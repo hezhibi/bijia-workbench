@@ -395,13 +395,16 @@ function renderOverview() {
   const sel = el("select", { id: "compSel", onchange: e => { CURRENT.compName = e.target.value; renderAll(); } });
   for (const n of compNames) {
     const c = State.competitors[n];
-    sel.append(el("option", { value: n, selected: n === CURRENT.compName ? "" : null }, `${n}（${c.latest.date}）`));
+    sel.append(el("option", { value: n, selected: n === CURRENT.compName ? "" : null }, c.latest ? `${n}（${c.latest.date}）` : `${n}（未传数据）`));
   }
   if (!CURRENT.compName || !State.competitors[CURRENT.compName]) CURRENT.compName = compNames[0];
   sel.value = CURRENT.compName;
 
   const result = computeFor(CURRENT.compName);
-  if (!result) { host.append(el("div", { class: "card" }, "该竞品暂无数据")); return; }
+  if (!result) {
+    host.append(el("div", { class: "row-bar" }, sel), el("div", { class: "card" }, `「${CURRENT.compName}」还没有数据——到「数据管理」上传它的第一期价格表。`));
+    return;
+  }
   const { rows, stats, comp } = result;
   CURRENT.rows = rows; CURRENT.stats = stats;
 
