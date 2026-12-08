@@ -252,6 +252,13 @@ const Crypto0 = {
     const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
     return JSON.parse(new TextDecoder().decode(plain));
   },
+  async encryptJson(key, obj) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = new TextEncoder().encode(JSON.stringify(obj));
+    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, data);
+    const b64 = buf => { const u = new Uint8Array(buf); let s = ""; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192)); return btoa(s); };
+    return { v: 1, iv: b64(iv.buffer), ct: b64(ct) };
+  },
   async exportKey(key) {
     const jwk = await crypto.subtle.exportKey("jwk", key);
     return JSON.stringify(jwk);
@@ -659,7 +666,9 @@ function renderData() {
       el("tr", {}, el("td", {}, h.date), el("td", {}, h.fileName || "—"), el("td", { class: "num" }, String(h.rows ? h.rows.length : 0))));
     compCards.append(el("div", { class: "card", style: "margin-top:12px" },
       el("h4", {}, `竞品「${name}」`),
-      el("div", { class: "muted" }, `当前数据：${c.latest.date} · ${c.latest.rows.length} 行 · 文件：${c.latest.fileName || "—"}`),
+      el("div", { class: "muted" }, c.latest
+        ? `当前数据：${c.latest.date} · ${c.latest.rows.length} 行 · 文件：${c.latest.fileName || "—"}`
+        : "还没有数据——上传第一期价格表后开始对比"),
       uploadZone("comp-" + name, `上传「${name}」新一期价格表`, async file => {
         try {
           const rows2d = await readXlsx(file);
@@ -724,23 +733,60 @@ function renderData() {
   );
 
   // 知识库同步配置
-  const whInput = el("input", { type: "text", class: "inp", style: "width:min(420px,70vw)", placeholder: "https://relay.t3.codes/v1/hooks/…", value: getKbWebhook() });
+  const whInput = el("input", { type: "text", class: "inp", style: "width:min(420px,70vw)", placeholder: "webhook 地址（https://relay.t3.codes/v1/hooks/…）", value: getKbWebhook() });
+  const tkInput = el("input", { type: "password", class: "inp", style: "width:min(420px,70vw)", placeholder: "GitHub 同步令牌（ghp_… 或 github_pat_…）", value: getGhToken() });
   const kbCard = el("div", { class: "card", style: "margin-top:12px" },
     el("h4", {}, "④ 知识库同步"),
-    el("div", { class: "muted", style: "margin-bottom:8px" }, "填入同步 webhook 后，每次上传表格会自动把原表 + 分析摘要同步进知识库（ruigou-ops）。留空则只存在本浏览器。"),
-    el("div", { class: "row-bar" }, whInput,
+    el("div", { class: "muted", style: "margin-bottom:8px" },
+      "两项都填好后，每次上传表格会自动加密同步进知识库（ruigou-ops/bijia），手机/电脑都能随时查。",
+      el("br"), "数据经 AES-256 加密后传输，公开仓库里也读不出价格。两项留空则数据只存在本浏览器。"),
+    el("div", { class: "row-bar" }, whInput),
+    el("div", { class: "row-bar", style: "margin-top:6px" }, tkInput,
       el("button", { class: "btn", onclick: () => {
         localStorage.setItem("bijia.kbWebhook", whInput.value.trim());
-        toast(whInput.value.trim() ? "已保存，下次上传自动同步" : "已清空，关闭自动同步");
+        localStorage.setItem("bijia.ghToken", tkInput.value.trim());
+        toast((whInput.value.trim() && tkInput.value.trim()) ? "已保存，下次上传自动同步" : "已保存（未填全则同步关闭）");
+        renderData();
       } }, "保存")),
-    el("div", { class: "muted sm" }, getKbWebhook() ? "当前状态：已配置 ✓" : "当前状态：未配置"),
+    el("div", { class: "muted sm" }, (getGhToken() && getKbWebhook()) ? "当前状态：已配置 ✓" : "当前状态：未配置或缺一项"),
   );
 
   host.append(oursCard, compCards, newCompCard, backupCard, kbCard);
 }
 
-// ---------------- 知识库同步（webhook 回传） ----------------
+// ---------------- 知识库同步（GitHub 收件箱 + webhook 触发） ----------------
+// 数据通道 = GitHub 仓库 inbox/ 目录（加密）；webhook 只负责触发接收端立即拉取。
 function getKbWebhook() { return localStorage.getItem("bijia.kbWebhook") || ""; }
+function getGhToken() { return localStorage.getItem("bijia.ghToken") || ""; }
+const GH_REPO = "hezhibi/bijia-workbench";
+const GH_BRANCH = "main";
+
+async function ghPutFile(path, contentB64, message) {
+  const token = getGhToken();
+  // 已存在则必须带 sha 覆盖
+  let sha = null;
+  try {
+    const r0 = await fetch(`https://api.github.com/repos/${GH_REPO}/contents/${path}?ref=${GH_BRANCH}`,
+      { headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json" } });
+    if (r0.ok) sha = (await r0.json()).sha;
+  } catch (e) { /* 不存在就新建 */ }
+  const body = { message, content: contentB64, branch: GH_BRANCH };
+  if (sha) body.sha = sha;
+  const r = await fetch(`https://api.github.com/repos/${GH_REPO}/contents/${path}`, {
+    method: "PUT",
+    headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error("GitHub 写入失败 " + r.status + " " + (await r.text()).slice(0, 120));
+  return true;
+}
+
+function utf8ToB64(str) {
+  const u = new TextEncoder().encode(str);
+  let s = "";
+  for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
+  return btoa(s);
+}
 
 function buildSummaryMd(compName) {
   const comp = State.competitors[compName];
@@ -798,29 +844,44 @@ function fileToB64(file) {
 }
 
 async function syncAfterUpload(type, compName, file, rowsCount) {
-  const url = getKbWebhook();
-  if (!url) { toast("提示：未配置知识库同步，数据只存在本浏览器（数据管理里可配）"); return; }
+  if (!getGhToken() || !getKbWebhook()) {
+    toast("提示：知识库同步未配置（数据管理→④），数据只存在本浏览器");
+    return;
+  }
   toast("正在同步到知识库…");
   try {
+    const key = await Crypto0.importKey(localStorage.getItem("bijia.key"));
+    const date = type === "competitor" ? State.competitors[compName].latest.date : todayStr();
+    const name = compName || "我方";
+    const safeBase = file.name.replace(/[^\w.一-鿿-]+/g, "_").slice(-60);
     const fileB64 = file.size < 400 * 1024 ? await fileToB64(file) : null;
-    // 等分析刷新完再生成摘要
-    const summaryMd = type === "competitor" ? buildSummaryMd(compName) : "";
-    const ret = await kbSync({
+
+    // 1. 加密数据包（含行数据+分析摘要+文件本体）写入 GitHub 收件箱
+    const bundle = {
       source: "bijia-workbench",
-      type,                      // "competitor" | "ours"
-      competitor: compName || null,
-      date: type === "competitor" ? State.competitors[compName].latest.date : todayStr(),
-      fileName: file.name,
-      rowsCount,
-      fileB64,
-      fileEncoding: fileB64 ? "base64-xlsx" : "too-large-skipped",
-      summaryMd,
-      oursExportedAt: State.ours.exportedAt,
-    });
-    if (ret.ok) toast("已同步到知识库 ✓");
-    else toast("知识库同步失败：" + (ret.error || ret.status), true);
+      type, competitor: compName, date,
+      fileName: file.name, rowsCount, fileB64,
+      oursBaseline: { exportedAt: State.ours.exportedAt, fileName: State.ours.fileName, skuCount: State.ours.skus.length },
+      summaryMd: type === "competitor" ? buildSummaryMd(compName) : null,
+      oursSkus: type === "ours" ? State.ours.skus : null,
+      compRows: type === "competitor" ? State.competitors[compName].latest.rows : null,
+      at: new Date().toISOString(),
+    };
+    const encPayload = await Crypto0.encryptJson(key, bundle);
+    const inboxPath = `inbox/${date}-${encodeURIComponent(name)}-${safeBase}.json`;
+    await ghPutFile(inboxPath, utf8ToB64(JSON.stringify(encPayload)), `bijia inbox: ${type} ${name} ${date}`);
+
+    // 2. webhook 触发接收端立即处理（body 只是信号，不带数据；触发失败有半小时定时兜底）
+    try {
+      await fetch(getKbWebhook(), {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ signal: "bijia-upload", type, competitor: compName, date, at: bundle.at }),
+      });
+    } catch (e) { /* 忽略，定时兜底会处理 */ }
+
+    toast("✓ 已同步到知识库（加密传输）");
   } catch (e) {
-    toast("知识库同步失败：" + e.message, true);
+    toast("知识库同步失败：" + e.message + "（数据已存本浏览器，可在数据管理导出快照手动同步）", true);
   }
 }
 
