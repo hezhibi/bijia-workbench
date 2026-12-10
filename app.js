@@ -441,7 +441,8 @@ function computeFor(compName) {
 function renderOverview() {
   const host = $("#tab-overview");
   host.innerHTML = "";
-  const compNames = Object.keys(State.competitors);
+  // 默认主竞品「鹅创」排最前，特价福利机等次级竞品在后
+  const compNames = Object.keys(State.competitors).sort((a, b) => (a === "鹅创" ? -1 : b === "鹅创" ? 1 : a.localeCompare(b)));
   if (!compNames.length) {
     host.append(el("div", { class: "card" }, "还没有竞品数据，请到「数据管理」上传竞品表格。"));
     return;
