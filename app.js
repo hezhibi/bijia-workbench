@@ -46,12 +46,20 @@ function parseOursSheet(rows2d) {
     if (!name || !spec || isNaN(price)) continue;
     const color = ((spec.match(/机身颜色:([^，,}]+)/) || [])[1] || "").trim();
     const storage = ((spec.match(/存储容量:([^，,}]+)/) || [])[1] || "").trim().toUpperCase().replace("GB", "G");
-    const cond = ((spec.match(/套餐类型:([^，,}]+)/) || [])[1] || "").trim();
+    const condRaw = ((spec.match(/套餐类型:([^，,}]+)/) || [])[1] || "").trim();
+    // 电池档：'95新（电池90%以上）' → cond=95新, battery=原电90%以上（容忍缺失右括号）
+    let battery = "", cond = condRaw;
+    const bm = condRaw.match(/^(\d+新|准新)\s*（\s*电池\s*(\d+)%以上\s*）?\s*$/);
+    if (bm && bm[2]) { cond = bm[1]; battery = `原电${bm[2]}%以上`; }
+    else {
+      const cm = condRaw.match(/^(\d+新|准新)/);
+      if (cm) cond = cm[1];
+    }
     const model = canonModel(String(name));
     if (!model) { errors.push(`第${i+1}行型号未识别: ${String(name).slice(0,40)}`); continue; }
     if (!color || !storage || !cond) { errors.push(`第${i+1}行规格解析失败`); continue; }
     const coupon = couponFor(model);
-    out.push({ model, color, storage, cond, price, coupon, final: price - coupon, name: String(name) });
+    out.push({ model, color, storage, cond, battery, price, coupon, final: price - coupon, name: String(name) });
   }
   return { skus: out, errors };
 }
@@ -80,16 +88,25 @@ const COMP_MODEL_MAP = {
 function compColorToOurs(model, cc) {
   const m = { "黑":"深空黑色","紫":"暗紫色","银":"银色","金":"金色","原色":"原色钛金属","白色":"白色钛金属","蓝色":"蓝色钛金属","沙漠金":"沙漠色钛金属","随机颜色":"随机颜色" };
   if (cc === "黑色") {
-    const s = parseInt(seriesOf(model), 10);
-    return s >= 15 ? "黑色钛金属" : "深空黑色";
+    // 仅 Pro 系 15 起映射为黑色钛金属；标准版黑色保持「黑色」
+    if (/Pro/.test(model)) {
+      const s = parseInt(seriesOf(model), 10);
+      return s >= 15 ? "黑色钛金属" : "深空黑色";
+    }
+    return "黑色";
   }
   return m[cc] !== undefined ? m[cc] : cc;
 }
 
 function battRank(b) {
+  if (!b) return 2;
   if (b.includes("换电")) return 0;
-  const order = { "原电80-89%":1, "原电80%以上":1, "原电85%以上":2, "原电90%以上":3 };
-  return order[b] !== undefined ? order[b] : 1;
+  const m = String(b).match(/(\d+)/);
+  const low = m ? parseInt(m[1], 10) : 85;
+  if (low < 85) return 1;
+  if (low < 90) return 2;
+  if (low < 95) return 3;
+  return 4;
 }
 
 function parseCompetitorSheet(rows2d) {
@@ -165,19 +182,22 @@ function compareAll(oursSkus, compRows) {
     let cs = (cidx.get(key) || []).filter(c => c.color !== "随机颜色");
     if (!cs.length) continue;
     cs.sort((a, b) => battRank(a.battery) - battRank(b.battery));
-    const base = cs[0];
+    // 电池档对齐：我方是「90%以上」高档 → 比竞对最高档；普通档 → 比竞对最低档
+    const ourHi = o.battery && /9\d%/.test(o.battery);
+    const base = ourHi ? cs[cs.length - 1] : cs[0];
     const rec = {
       model: o.model, storage: o.storage, cond: o.cond, color: o.color,
-      ourPrice: o.price, coupon: o.coupon, ourFinal: o.final,
+      ourPrice: o.price, coupon: o.coupon, ourFinal: o.final, ourBattery: o.battery || "",
       compBattery: base.battery, compDaily: base.daily, compFinal: base.final,
       diff: o.final - base.final,
       compHasCouponCol: base.hasCouponCol,
     };
-    if (cs.length > 1) {
-      const extra = cs[cs.length - 1]; // 最高电池档
-      rec.compFinalT2 = extra.final;
-      rec.compBattT2 = extra.battery;
-      rec.diffT2 = o.final - extra.final;
+    // 另一档对照价（若竞对有多档）
+    const other = ourHi ? cs[0] : cs[cs.length - 1];
+    if (cs.length > 1 && other !== base) {
+      rec.compFinalT2 = other.final;
+      rec.compBattT2 = other.battery;
+      rec.diffT2 = o.final - other.final;
     }
     rows.push(rec);
   }
@@ -319,9 +339,41 @@ const State = {
     const bundle = await Crypto0.decryptJson(key, payload);
     const oursOv = await DB.get("oursOverride");
     const comps = await DB.get("competitors");
-    if (oursOv) { this.ours = oursOv; this.oursIsOverride = true; }
-    else this.ours = { skus: bundle.ours.skus, exportedAt: bundle.ours.exportedAt, fileName: bundle.ours.fileName };
-    this.competitors = comps || bundle.competitors;
+    // 我方基线：内嵌较新则用内嵌（自动管道每日更新）；本地上传覆盖版较新则保留覆盖版
+    const embeddedOurs = { skus: bundle.ours.skus, exportedAt: bundle.ours.exportedAt, fileName: bundle.ours.fileName };
+    if (oursOv && String(oursOv.exportedAt) >= String(embeddedOurs.exportedAt)) {
+      this.ours = oursOv; this.oursIsOverride = true;
+    } else {
+      this.ours = embeddedOurs; this.oursIsOverride = false;
+    }
+    // 竞品：按竞对逐个比较内嵌与本地日期，谁新用谁；history 取并集去重
+    const embedded = bundle.competitors || {};
+    const local = comps || {};
+    const merged = {};
+    for (const name of new Set([...Object.keys(embedded), ...Object.keys(local)])) {
+      const e = embedded[name], l = local[name];
+      if (e && !l) { merged[name] = e; continue; }
+      if (l && !e) { merged[name] = l; continue; }
+      const eDate = e.latest?.date || "";
+      const lDate = l.latest?.date || "";
+      const newer = eDate >= lDate ? e : l;
+      const older = eDate >= lDate ? l : e;
+      // 合并历史：两边 history + 败方的 latest（若不在胜方 history/latest 里）按日期去重
+      const seen = new Set();
+      const hist = [];
+      const pushHist = h => {
+        if (!h || !h.date) return;
+        const k = h.date + "|" + (h.rows ? h.rows.length : 0);
+        if (seen.has(k)) return;
+        seen.add(k); hist.push(h);
+      };
+      for (const h of (newer.history || [])) pushHist(h);
+      for (const h of (older.history || [])) pushHist(h);
+      if (older.latest && older.latest.date && older.latest.date !== newer.latest?.date) pushHist(older.latest);
+      hist.sort((a, b) => String(a.date) < String(b.date) ? -1 : 1);
+      merged[name] = { ...newer, history: hist };
+    }
+    this.competitors = merged;
   },
   async saveOurs() { if (this.oursIsOverride) await DB.set("oursOverride", this.ours); },
   async saveComps() { await DB.set("competitors", this.competitors); },
@@ -916,6 +968,272 @@ function exportSnapshot() {
   el("a", { href: URL.createObjectURL(blob), download: `比价工作台快照_${todayStr()}.json` }).click();
 }
 
+// ---------------- 态势页（竞争全景） ----------------
+const POSTURE_MODEL_ORDER = ["iPhone 14","iPhone 14 Pro","iPhone 14 Pro Max","iPhone 15","iPhone 15 Pro","iPhone 15 Pro Max","iPhone 16","iPhone 16 Pro","iPhone 16 Pro Max","iPhone 17","iPhone 17 Pro","iPhone 17 Pro Max"];
+const POSTURE_SHORT = {"iPhone 14":"14","iPhone 14 Pro":"14P","iPhone 14 Pro Max":"14PM","iPhone 15":"15","iPhone 15 Pro":"15P","iPhone 15 Pro Max":"15PM","iPhone 16":"16","iPhone 16 Pro":"16P","iPhone 16 Pro Max":"16PM","iPhone 17":"17","iPhone 17 Pro":"17P","iPhone 17 Pro Max":"17PM"};
+const POSTURE_ST = {"128G":0,"256G":1,"512G":2,"1TB":3,"2TB":4};
+
+function postureDiffColor(d) {
+  if (d === null || d === undefined) return "var(--muted)";
+  if (d <= -200) return "#16a34a";
+  if (d < 0) return "#22c55e";
+  if (d === 0) return "var(--muted)";
+  if (d <= 200) return "#f59e0b";
+  return "#ef4444";
+}
+function postureDiffBg(d) {
+  if (d === null || d === undefined) return "transparent";
+  if (d <= -200) return "rgba(22,163,74,.18)";
+  if (d < 0) return "rgba(34,197,94,.12)";
+  if (d === 0) return "transparent";
+  if (d <= 200) return "rgba(245,158,11,.12)";
+  return "rgba(239,68,68,.15)";
+}
+
+// 规格矩阵：机型×容量×成色 → 双方最低价/覆盖状态
+function buildPostureMatrix(oursSkus, compRows) {
+  const oursIdx = new Map(), compIdx = new Map();
+  for (const o of oursSkus) {
+    const k = [o.model, o.storage, o.cond].join("|");
+    if (!oursIdx.has(k)) oursIdx.set(k, []);
+    oursIdx.get(k).push(o);
+  }
+  for (const c of compRows) {
+    if (c.color === "随机颜色") continue;
+    const k = [c.model, c.storage, c.cond].join("|");
+    if (!compIdx.has(k)) compIdx.set(k, []);
+    compIdx.get(k).push(c);
+  }
+  const matrix = [];
+  for (const model of POSTURE_MODEL_ORDER) {
+    const keys = new Set();
+    for (const k of oursIdx.keys()) if (k.startsWith(model + "|")) keys.add(k);
+    for (const k of compIdx.keys()) if (k.startsWith(model + "|")) keys.add(k);
+    const sorted = [...keys].sort((a, b) => {
+      const pa = a.split("|"), pb = b.split("|");
+      return (POSTURE_ST[pa[1]] ?? 9) - (POSTURE_ST[pb[1]] ?? 9) || (COND_ORDER[pa[2]] ?? 9) - (COND_ORDER[pb[2]] ?? 9);
+    });
+    for (const k of sorted) {
+      const [, st, cd] = k.split("|");
+      const oo = oursIdx.get(k) || [];
+      const cc = compIdx.get(k) || [];
+      // 竞对同规格多电池档时取最低档价（口径对齐 compareAll）
+      const cheapest = arr => arr.reduce((m, x) => {
+        const v = x.final;
+        return v < m ? v : m;
+      }, Infinity);
+      const ourMin = oo.length ? Math.min(...oo.map(x => x.final)) : null;
+      // 竞对：先按电池档排序取最低档里的最低价
+      let compMin = null;
+      if (cc.length) {
+        const sortedCc = [...cc].sort((a, b) => battRank(a.battery) - battRank(b.battery));
+        const lowestRank = battRank(sortedCc[0].battery);
+        const lows = sortedCc.filter(c => battRank(c.battery) === lowestRank);
+        compMin = Math.min(...lows.map(x => x.final));
+      }
+      matrix.push({
+        model, storage: st, cond: cd,
+        ourN: oo.length, compN: cc.length, ourMin, compMin,
+        diff: (ourMin !== null && compMin !== null) ? ourMin - compMin : null,
+        coverage: oo.length && cc.length ? "both" : (oo.length ? "ours_only" : "comp_only"),
+      });
+    }
+  }
+  return matrix;
+}
+
+function renderPosture() {
+  const host = $("#tab-posture");
+  if (!host) return;
+  host.innerHTML = "";
+  const comp = State.competitors["鹅创"];
+  if (!comp || !comp.latest) {
+    host.append(el("div", { class: "card" }, "还没有鹅创数据。"));
+    return;
+  }
+  const compRows = comp.latest.rows;
+  const oursSkus = State.ours.skus;
+  const rows = compareAll(oursSkus, compRows);
+  const matrix = buildPostureMatrix(oursSkus, compRows);
+
+  // ---------- 头版总评 ----------
+  const byModel = new Map();
+  for (const r of rows) {
+    if (!byModel.has(r.model)) byModel.set(r.model, []);
+    byModel.get(r.model).push(r);
+  }
+  const modelStats = [];
+  for (const mdl of POSTURE_MODEL_ORDER) {
+    const rs = byModel.get(mdl) || [];
+    if (!rs.length) { modelStats.push({ model: mdl, n: 0 }); continue; }
+    const diffs = rs.map(r => r.diff);
+    modelStats.push({
+      model: mdl, n: rs.length,
+      neg: diffs.filter(d => d < 0).length,
+      zero: diffs.filter(d => d === 0).length,
+      pos: diffs.filter(d => d > 0).length,
+      avg: diffs.reduce((a, b) => a + b, 0) / diffs.length,
+      mn: Math.min(...diffs), mx: Math.max(...diffs),
+    });
+  }
+  // 小样本（<8 对）不贴胜负标签，归入「观察」
+  const winModels = modelStats.filter(s => s.n >= 8 && s.avg < -50).length;
+  const closeModels = modelStats.filter(s => s.n >= 8 && s.avg >= -50 && s.avg <= 100).length;
+  const loseModels = modelStats.filter(s => s.n >= 8 && s.avg > 100).length;
+  const watchModels = modelStats.filter(s => s.n > 0 && s.n < 8).length;
+  const bestS = modelStats.filter(s => s.n).reduce((a, b) => !a || b.avg < a.avg ? b : a, null);
+  const worstS = modelStats.filter(s => s.n).reduce((a, b) => !a || b.avg > a.avg ? b : a, null);
+  host.append(el("div", { class: "posture-hero" },
+    el("h2", {}, `鹅创竞争态势 · ${comp.latest.date}`),
+    el("p", { html: `<b>总评：${winModels >= 4 ? "优势在我" : winModels >= 2 ? "互有胜负" : "承压"}。</b>12 机型中 ${winModels} 个全胜或净胜、${closeModels} 个贴身、${loseModels} 个落后${watchModels ? `、${watchModels} 个小样本观察中` : ""}。严格对齐可比 <b>${rows.length} 对</b> SKU。` }),
+    el("p", { html: bestS && worstS ? `最大王牌：<b>${POSTURE_SHORT[bestS.model]} 平均${fmtDiff(bestS.avg)}</b>；最大短板：<b>${POSTURE_SHORT[worstS.model]} 平均${fmtDiff(worstS.avg)}</b>。` : "" }),
+  ));
+
+  // ---------- 热力图 ----------
+  const storages = ["128G", "256G", "512G", "1TB", "2TB"];
+  const heatRows = [];
+  for (const m of POSTURE_MODEL_ORDER) {
+    const cells = [];
+    for (const st of storages) {
+      const cell = matrix.find(x => x.model === m && x.storage === st && x.cond === "95新");
+      if (!cell) { cells.push('<td class="empty">—</td>'); continue; }
+      if (cell.coverage === "ours_only") {
+        cells.push(`<td class="whitespace"><div class="cv">只我们有</div><div class="cp">¥${cell.ourMin}</div></td>`);
+      } else if (cell.coverage === "comp_only") {
+        cells.push(`<td class="dangerzone"><div class="cv">只竞对有</div><div class="cp">¥${cell.compMin}</div></td>`);
+      } else {
+        cells.push(`<td style="background:${postureDiffBg(cell.diff)}"><div class="cd" style="color:${postureDiffColor(cell.diff)}">${fmtDiff(cell.diff)}</div><div class="cp">¥${cell.ourMin} vs ¥${cell.compMin}</div></td>`);
+      }
+    }
+    heatRows.push(`<tr><td class="mh">${POSTURE_SHORT[m]}</td>${cells.join("")}</tr>`);
+  }
+  host.append(el("div", { class: "card" },
+    el("div", { class: "pt-title" }, "机型 × 容量 价差热力图", el("span", { class: "pt-sub" }, "95新主力规格 · 双方最低价对最低价 · 负（绿）= 我方便宜")),
+    el("div", { html: `<table class="heat"><tr><th></th>${storages.map(s => `<th>${s}</th>`).join("")}</tr>${heatRows.join("")}</table>` }),
+    el("div", { class: "note" }, "空格 = 双方都没有该规格。「只我们有」= 空白机会格；「只竞对有」= 我们缺货的威胁格。点击「SKU 明细」可按机型逐格深挖。"),
+  ));
+
+  // ---------- 胜负全景 ----------
+  const bars = modelStats.filter(s => s.n).map(s => {
+    const negPct = s.neg / s.n * 100, zeroPct = s.zero / s.n * 100, posPct = s.pos / s.n * 100;
+    const cls = s.avg < -50 ? "good" : s.avg <= 0 ? "ok" : s.avg <= 100 ? "warn" : "bad";
+    return `<div class="vrow"><div class="vm">${POSTURE_SHORT[s.model]}</div><div class="vbar"><div class="vneg" style="width:${negPct}%"></div><div class="vzero" style="width:${zeroPct}%"></div><div class="vpos" style="width:${posPct}%"></div></div><div class="vn ${cls}">${fmtDiff(s.avg)}<span class="vsub">${s.neg}胜/${s.pos}负</span></div></div>`;
+  });
+  host.append(el("div", { class: "card" },
+    el("div", { class: "pt-title" }, "十二机型胜负全景", el("span", { class: "pt-sub" }, "严格对齐：同机型+容量+成色+颜色 · 电池档对齐（我方90+对竞对最高档）")),
+    el("div", { html: bars.join("") }),
+  ));
+
+  // ---------- 主推建议（数据驱动生成） ----------
+  const pushCards = [];
+  // 全胜机型聚合：pos=0 且样本足够
+  const crush = modelStats.filter(s => s.n >= 8 && s.pos === 0 && s.avg < 0);
+  if (crush.length) {
+    // 按系列分组（14 系一起说）
+    const s14 = crush.filter(s => s.model.includes("14"));
+    const sRest = crush.filter(s => !s.model.includes("14"));
+    if (s14.length) {
+      const comp14all = s14.flatMap(s => compRows.filter(c => c.model === s.model));
+      const comp14hd = comp14all.filter(c => c.battery && c.battery.includes("换电")).length;
+      const allN = s14.reduce((a, s) => a + s.n, 0);
+      const avgAll = s14.reduce((a, s) => a + s.avg * s.n, 0) / allN;
+      pushCards.push({
+        medal: "🥇", title: "iPhone 14 全系（含 Pro/PM）", tag: "全面碾压，无一败阵",
+        desc: `${allN}/${allN} 对全胜，平均便宜 ¥${Math.abs(Math.round(avgAll))}。` +
+          (comp14hd > comp14all.length * 0.5 ? "竞对 14 系多为换电 100% 机芯、我们是原电——价格更低还口径更优，话术可直接打「同价买原电」。" : ""),
+        cls: "good",
+      });
+    }
+    for (const s of sRest) {
+      pushCards.push({
+        medal: "🥇", title: POSTURE_SHORT[s.model] + " 全系", tag: "全胜零败",
+        desc: `${s.n}/${s.n} 对全胜，平均便宜 ¥${Math.abs(Math.round(s.avg))}。`, cls: "good",
+      });
+    }
+  }
+  // 净胜但有败阵的机型（断层优势）
+  const strong = modelStats.filter(s => s.n >= 8 && s.avg < -150 && s.pos > 0 && !crush.includes(s));
+  for (const s of strong) {
+    pushCards.push({ medal: "🥈", title: POSTURE_SHORT[s.model], tag: "断层优势", desc: `平均便宜 ¥${Math.abs(Math.round(s.avg))}，最大单规格差 ¥${Math.abs(Math.round(s.mn))}。${s.neg}胜/${s.pos}负，胜面远大于负。`, cls: "good" });
+  }
+  // 贴身机聚合
+  const close = modelStats.filter(s => s.n >= 8 && s.avg >= -50 && s.avg <= 100 && !crush.includes(s) && !strong.includes(s));
+  if (close.length) {
+    const names = close.map(s => POSTURE_SHORT[s.model]).join(" / ");
+    pushCards.push({ medal: "⚔️", title: names, tag: "贴身缠斗，靠颜色与电池口径打", desc: "胜负参半的机型。赢面在颜色齐备度和电池口径，适合搭配话术主推而非价格硬刚。", cls: "ok" });
+  }
+  host.append(el("div", { class: "card" },
+    el("div", { class: "pt-title" }, "主推建议", el("span", { class: "pt-sub" }, `基于 ${comp.latest.date} 鹅创实价自动生成`)),
+    el("div", { html: `<div class="pushgrid">${pushCards.map(c => `<div class="push ${c.cls}"><div class="pm">${c.medal}</div><div class="pt">${c.title}</div><div class="ptag">${c.tag}</div><div class="pd">${c.desc}</div></div>`).join("")}</div>` }),
+  ));
+
+  // ---------- 警戒清单 ----------
+  const warns = [];
+  // 系统性落后：样本足够且全负
+  const sysLose = modelStats.filter(s => s.n >= 8 && s.neg === 0 && s.avg > 100);
+  for (const s of sysLose) {
+    warns.push({ title: s.model, diff: fmtDiff(s.avg), tag: "系统性落后", desc: `${s.n}/${s.n} 对全负，非偶然。非走量款可不硬拼，或复查我方定价。` });
+  }
+  // 小样本高价差：归为观察而非定论
+  const smallLose = modelStats.filter(s => s.n > 0 && s.n < 8 && s.avg > 100);
+  if (smallLose.length) {
+    const names = smallLose.map(s => `${POSTURE_SHORT[s.model]}（${s.n}对 ${fmtDiff(s.avg)}）`).join("、");
+    warns.push({ title: "小样本落后", diff: "观察中", tag: "样本不足，不妄动", desc: `${names}。竞对在这些机型货极稀，可能是引流价而非主力成交价——建议连续观察数日再决定是否调价。` });
+  }
+  // 胜负参半但峰值大的机型
+  const partial = modelStats.filter(s => s.n >= 8 && s.pos > 0 && s.neg > 0 && s.mx >= 150);
+  for (const s of partial) {
+    warns.push({ title: `${s.model} 部分规格`, diff: `峰值 ${fmtDiff(s.mx)}`, tag: "局部失守", desc: `同机型 ${s.neg}胜${s.pos}负——颗粒度问题，建议逐格看明细表调整，不要整体动价。` });
+  }
+  const compOnlyCells = matrix.filter(m => m.coverage === "comp_only");
+  if (compOnlyCells.length) {
+    const list = compOnlyCells.map(m => `${POSTURE_SHORT[m.model]} ${m.storage}${m.cond}`).join("、");
+    warns.push({ title: "规格空缺", diff: `${compOnlyCells.length} 格`, tag: "竞对有货我们没货", desc: `${list}。竞对在有货的地方我们没有，就是白送的订单——评估是否补货。` });
+  }
+  if (warns.length) {
+    host.append(el("div", { class: "card" },
+      el("div", { class: "pt-title" }, "警戒清单", el("span", { class: "pt-sub" }, "竞对占优或需要决策的位置")),
+      el("div", { html: warns.map(w => `<div class="wrow"><div class="wt">${w.title}</div><div class="wd2">${w.diff}</div><div class="wtg">${w.tag}</div><div class="wdesc">${w.desc}</div></div>`).join("") }),
+    ));
+  }
+
+  // ---------- 覆盖版图 ----------
+  const both = matrix.filter(m => m.coverage === "both").length;
+  const oursOnly = matrix.filter(m => m.coverage === "ours_only").length;
+  const compOnlyN = compOnlyCells.length;
+  host.append(el("div", { class: "card" },
+    el("div", { class: "pt-title" }, "规格覆盖版图", el("span", { class: "pt-sub" }, `机型×容量×成色 共 ${matrix.length} 格`)),
+    el("div", { html: `<div class="covrow">
+      <div class="covstat"><div class="bignum">${both}</div><div class="biglabel">交锋格<br><span class="mut">双方同场竞技</span></div></div>
+      <div class="covstat"><div class="bignum green">${oursOnly}</div><div class="biglabel">独占格<br><span class="mut">竞对没有的规格</span></div></div>
+      <div class="covstat"><div class="bignum red">${compOnlyN}</div><div class="biglabel">空缺格<br><span class="mut">我们没货的规格</span></div></div>
+    </div>` }),
+  ));
+
+  // ---------- 电池口径 ----------
+  const battDist = new Map();
+  for (const c of compRows) {
+    if (c.color === "随机颜色") continue;
+    const k = c.model;
+    if (!battDist.has(k)) battDist.set(k, new Map());
+    const bd = battDist.get(k);
+    const b = c.battery || "无标注";
+    bd.set(b, (bd.get(b) || 0) + 1);
+  }
+  const battRows = [];
+  for (const m of POSTURE_MODEL_ORDER) {
+    const bd = battDist.get(m);
+    if (!bd) continue;
+    const parts = [...bd.entries()].map(([b, n]) => `${b}×${n}`).join(" · ");
+    battRows.push(`<tr><td class="mh">${POSTURE_SHORT[m]}</td><td>${parts}</td></tr>`);
+  }
+  host.append(el("div", { class: "card" },
+    el("div", { class: "pt-title" }, "竞对电池档位分布", el("span", { class: "pt-sub" }, "比价口径：我方普通档对竞对最低档，我方90+档对竞对最高档")),
+    el("div", { html: `<table class="heat">${battRows.join("")}</table>` }),
+    el("div", { class: "note" }, "竞对换电机芯与我方原电口径不同——价格相当时我方实为占优。具体每档价差见「SKU 明细」的电池档对照列。"),
+  ));
+}
+
 // ---------------- 说明页 ----------------
 function renderHelp() {
   $("#tab-help").innerHTML = `
@@ -969,6 +1287,7 @@ function renderAll() {
   renderOverview();
   renderDetail();
   renderData();
+  renderPosture();
 }
 
 // ---------------- 启动 ----------------
