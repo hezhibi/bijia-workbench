@@ -31,6 +31,9 @@ function couponFor(model) {
   return 0;
 }
 const MODEL_ORDER = ["iPhone 14 Pro","iPhone 14 Pro Max","iPhone 15 Pro","iPhone 15 Pro Max","iPhone 16 Pro","iPhone 16 Pro Max"];
+// 全机型顺序（排序用）：从早到晚。MODEL_ORDER 仅用于总览图表的 6 机型迭代口径，勿混用。
+const FULL_MODEL_ORDER = ["iPhone 14","iPhone 14 Pro","iPhone 14 Pro Max","iPhone 15","iPhone 15 Pro","iPhone 15 Pro Max","iPhone 16","iPhone 16 Pro","iPhone 16 Pro Max","iPhone 17","iPhone 17 Pro","iPhone 17 Pro Max"];
+function modelRank(m) { const i = FULL_MODEL_ORDER.indexOf(m); return i === -1 ? 99 : i; }
 const SHORT = {"iPhone 14 Pro":"14 Pro","iPhone 14 Pro Max":"14 Pro Max","iPhone 15 Pro":"15 Pro","iPhone 15 Pro Max":"15 Pro Max","iPhone 16 Pro":"16 Pro","iPhone 16 Pro Max":"16 Pro Max","iPhone 14":"14","iPhone 15":"15","iPhone 16":"16","iPhone 17":"17","iPhone 17 Pro":"17 Pro","iPhone 17 Pro Max":"17 Pro Max"};
 const ST_ORDER = {"128G":0,"256G":1,"512G":2,"1TB":3};
 const COND_ORDER = {"90新":0,"95新":1,"98新":2,"99新":3,"准新":4};
@@ -617,7 +620,7 @@ function renderDetail() {
     if (fz === "neg") rs = rs.filter(r => r.diff < 0);
     if (fz === "zero") rs = rs.filter(r => r.diff === 0);
     rs.sort((a, b) => {
-      const mo = MODEL_ORDER.indexOf(a.model) - MODEL_ORDER.indexOf(b.model);
+      const mo = modelRank(a.model) - modelRank(b.model);
       if (mo) return mo;
       const so = (ST_ORDER[a.storage] ?? 9) - (ST_ORDER[b.storage] ?? 9);
       if (so) return so;
@@ -682,7 +685,7 @@ function exportMarkdown() {
   lines.push("");
   lines.push(`| 型号 | 容量 | 成色 | 颜色 | 我方券后 | 竞品券后 | 价差 | 竞品电池 |`);
   lines.push(`|---|---|---|---|---|---|---|---|`);
-  const sorted = [...CURRENT.rows].sort((a, b) => MODEL_ORDER.indexOf(a.model) - MODEL_ORDER.indexOf(b.model) || b.diff - a.diff);
+  const sorted = [...CURRENT.rows].sort((a, b) => modelRank(a.model) - modelRank(b.model) || b.diff - a.diff);
   for (const r of sorted) {
     lines.push(`| ${r.model} | ${r.storage} | ${r.cond} | ${r.color} | ${r.ourFinal} | ${r.compFinal} | ${fmtDiff(r.diff)} | ${r.compBattery} |`);
   }
@@ -862,7 +865,7 @@ function buildSummaryMd(compName) {
   lines.push("");
   lines.push("| 型号 | 容量 | 成色 | 颜色 | 我方券后 | 竞品券后 | 价差 | 竞品电池 |");
   lines.push("|---|---|---|---|---|---|---|---|");
-  const sorted = [...CURRENT.rows].sort((a, b) => MODEL_ORDER.indexOf(a.model) - MODEL_ORDER.indexOf(b.model) || (ST_ORDER[a.storage] ?? 9) - (ST_ORDER[b.storage] ?? 9) || (COND_ORDER[a.cond] ?? 9) - (COND_ORDER[b.cond] ?? 9) || b.diff - a.diff);
+  const sorted = [...CURRENT.rows].sort((a, b) => modelRank(a.model) - modelRank(b.model) || (ST_ORDER[a.storage] ?? 9) - (ST_ORDER[b.storage] ?? 9) || (COND_ORDER[a.cond] ?? 9) - (COND_ORDER[b.cond] ?? 9) || b.diff - a.diff);
   for (const r of sorted) {
     lines.push(`| ${r.model} | ${r.storage} | ${r.cond} | ${r.color} | ${r.ourFinal} | ${r.compFinal} | ${fmtDiff(r.diff)} | ${r.compBattery} |`);
   }
