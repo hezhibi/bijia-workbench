@@ -1094,17 +1094,60 @@ function renderPosture() {
   ));
 
   // ---------- 热力图 ----------
+  // 辅助：竞对在该 机型×容量 下任意成色的最低价（成色错位兜底，避免误报「只我们有」）
+  const compAnyCond = (model, st) => {
+    const rows = compRows.filter(c => c.model === model && c.storage === st && c.color !== "随机颜色");
+    if (!rows.length) return null;
+    const sorted = [...rows].sort((a, b) => battRank(a.battery) - battRank(b.battery));
+    const lowestRank = battRank(sorted[0].battery);
+    const lows = sorted.filter(c => battRank(c.battery) === lowestRank);
+    const best = lows.reduce((m, x) => x.final < m.final ? x : m, lows[0]);
+    return { price: best.final, cond: best.cond };
+  };
+  const oursAnyCond = (model, st) => {
+    const rows = oursSkus.filter(o => o.model === model && o.storage === st);
+    if (!rows.length) return null;
+    const best = rows.reduce((m, x) => x.final < m.final ? x : m, rows[0]);
+    return { price: best.final, cond: best.cond };
+  };
   const storages = ["128G", "256G", "512G", "1TB", "2TB"];
   const heatRows = [];
   for (const m of POSTURE_MODEL_ORDER) {
     const cells = [];
     for (const st of storages) {
       const cell = matrix.find(x => x.model === m && x.storage === st && x.cond === "95新");
-      if (!cell) { cells.push('<td class="empty">—</td>'); continue; }
+      const compAny = compAnyCond(m, st);
+      const oursAny = oursAnyCond(m, st);
+      if (!cell) {
+        // 双方都没有 95新这一档 —— 但可能其他成色有货
+        if (compAny && !oursAny) {
+          cells.push(`<td class="dangerzone"><div class="cv">竞对${compAny.cond}</div><div class="cp">¥${compAny.price}（我们无货）</div></td>`);
+        } else if (!compAny && oursAny) {
+          cells.push(`<td class="whitespace"><div class="cv">只我们有</div><div class="cp">¥${oursAny.price}</div></td>`);
+        } else if (compAny && oursAny) {
+          // 双方都有货但都不是95新 —— 异档对照
+          const d = oursAny.price - compAny.price;
+          cells.push(`<td style="background:${postureDiffBg(d)}"><div class="cd" style="color:${postureDiffColor(d)}">${fmtDiff(d)}</div><div class="cp">${oursAny.cond}¥${oursAny.price} vs ${compAny.cond}¥${compAny.price}</div></td>`);
+        } else {
+          cells.push('<td class="empty">—</td>');
+        }
+        continue;
+      }
       if (cell.coverage === "ours_only") {
-        cells.push(`<td class="whitespace"><div class="cv">只我们有</div><div class="cp">¥${cell.ourMin}</div></td>`);
+        // 我方有95新，竞对没有——但竞对可能有其他成色（成色错位情报，不是空白）
+        if (compAny) {
+          const d = cell.ourMin - compAny.price;
+          cells.push(`<td style="background:${postureDiffBg(d)}"><div class="cd" style="color:${postureDiffColor(d)}">${fmtDiff(d)}</div><div class="cp">95新¥${cell.ourMin} vs ${compAny.cond}¥${compAny.price}</div></td>`);
+        } else {
+          cells.push(`<td class="whitespace"><div class="cv">只我们有</div><div class="cp">¥${cell.ourMin}</div></td>`);
+        }
       } else if (cell.coverage === "comp_only") {
-        cells.push(`<td class="dangerzone"><div class="cv">只竞对有</div><div class="cp">¥${cell.compMin}</div></td>`);
+        if (oursAny) {
+          const d = oursAny.price - cell.compMin;
+          cells.push(`<td style="background:${postureDiffBg(d)}"><div class="cd" style="color:${postureDiffColor(d)}">${fmtDiff(d)}</div><div class="cp">${oursAny.cond}¥${oursAny.price} vs 95新¥${cell.compMin}</div></td>`);
+        } else {
+          cells.push(`<td class="dangerzone"><div class="cv">只竞对有</div><div class="cp">¥${cell.compMin}</div></td>`);
+        }
       } else {
         cells.push(`<td style="background:${postureDiffBg(cell.diff)}"><div class="cd" style="color:${postureDiffColor(cell.diff)}">${fmtDiff(cell.diff)}</div><div class="cp">¥${cell.ourMin} vs ¥${cell.compMin}</div></td>`);
       }
@@ -1114,7 +1157,7 @@ function renderPosture() {
   host.append(el("div", { class: "card" },
     el("div", { class: "pt-title" }, "机型 × 容量 价差热力图", el("span", { class: "pt-sub" }, "95新主力规格 · 双方最低价对最低价 · 负（绿）= 我方便宜")),
     el("div", { html: `<table class="heat"><tr><th></th>${storages.map(s => `<th>${s}</th>`).join("")}</tr>${heatRows.join("")}</table>` }),
-    el("div", { class: "note" }, "空格 = 双方都没有该规格。「只我们有」= 空白机会格；「只竞对有」= 我们缺货的威胁格。点击「SKU 明细」可按机型逐格深挖。"),
+    el("div", { class: "note" }, "空格 = 双方都没有该规格。异档格（如「95新¥x vs 90新¥y」）= 竞对没有同成色、用相邻成色对照——竞对低成色低价抢客的情报。「只我们有」= 竞对该容量完全无货。点击「SKU 明细」逐格深挖。"),
   ));
 
   // ---------- 胜负全景 ----------
@@ -1189,10 +1232,19 @@ function renderPosture() {
   for (const s of partial) {
     warns.push({ title: `${s.model} 部分规格`, diff: `峰值 ${fmtDiff(s.mx)}`, tag: "局部失守", desc: `同机型 ${s.neg}胜${s.pos}负——颗粒度问题，建议逐格看明细表调整，不要整体动价。` });
   }
-  const compOnlyCells = matrix.filter(m => m.coverage === "comp_only");
-  if (compOnlyCells.length) {
-    const list = compOnlyCells.map(m => `${POSTURE_SHORT[m.model]} ${m.storage}${m.cond}`).join("、");
-    warns.push({ title: "规格空缺", diff: `${compOnlyCells.length} 格`, tag: "竞对有货我们没货", desc: `${list}。竞对在有货的地方我们没有，就是白送的订单——评估是否补货。` });
+  // 规格空缺：按 机型×容量 任意成色口径判定（成色错位不算空缺）
+  const gapSet = new Map();
+  for (const m of matrix) {
+    const key = m.model + "|" + m.storage;
+    if (!gapSet.has(key)) gapSet.set(key, { model: m.model, storage: m.storage, ours: false, comp: false, compConds: new Set() });
+    const g = gapSet.get(key);
+    if (m.ourN) g.ours = true;
+    if (m.compN) { g.comp = true; g.compConds.add(m.cond); }
+  }
+  const realGaps = [...gapSet.values()].filter(g => g.comp && !g.ours);
+  if (realGaps.length) {
+    const list = realGaps.map(g => `${POSTURE_SHORT[g.model]} ${g.storage}`).join("、");
+    warns.push({ title: "规格空缺", diff: `${realGaps.length} 格`, tag: "竞对有货我们没货", desc: `${list}。竞对在有货的地方我们没有，就是白送的订单——评估是否补货。` });
   }
   if (warns.length) {
     host.append(el("div", { class: "card" },
@@ -1201,16 +1253,17 @@ function renderPosture() {
     ));
   }
 
-  // ---------- 覆盖版图 ----------
-  const both = matrix.filter(m => m.coverage === "both").length;
-  const oursOnly = matrix.filter(m => m.coverage === "ours_only").length;
-  const compOnlyN = compOnlyCells.length;
+  // ---------- 覆盖版图（机型×容量 任意成色口径） ----------
+  const gapList = [...gapSet.values()];
+  const bothN = gapList.filter(g => g.comp && g.ours).length;
+  const oursOnlyN = gapList.filter(g => !g.comp && g.ours).length;
+  const compOnlyN2 = realGaps.length;
   host.append(el("div", { class: "card" },
-    el("div", { class: "pt-title" }, "规格覆盖版图", el("span", { class: "pt-sub" }, `机型×容量×成色 共 ${matrix.length} 格`)),
+    el("div", { class: "pt-title" }, "规格覆盖版图", el("span", { class: "pt-sub" }, `机型×容量 共 ${gapList.length} 格 · 任意成色有货即算覆盖`)),
     el("div", { html: `<div class="covrow">
-      <div class="covstat"><div class="bignum">${both}</div><div class="biglabel">交锋格<br><span class="mut">双方同场竞技</span></div></div>
-      <div class="covstat"><div class="bignum green">${oursOnly}</div><div class="biglabel">独占格<br><span class="mut">竞对没有的规格</span></div></div>
-      <div class="covstat"><div class="bignum red">${compOnlyN}</div><div class="biglabel">空缺格<br><span class="mut">我们没货的规格</span></div></div>
+      <div class="covstat"><div class="bignum">${bothN}</div><div class="biglabel">交锋格<br><span class="mut">双方同场竞技</span></div></div>
+      <div class="covstat"><div class="bignum green">${oursOnlyN}</div><div class="biglabel">独占格<br><span class="mut">竞对没有的规格</span></div></div>
+      <div class="covstat"><div class="bignum red">${compOnlyN2}</div><div class="biglabel">空缺格<br><span class="mut">我们没货的规格</span></div></div>
     </div>` }),
   ));
 
