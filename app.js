@@ -89,7 +89,8 @@ const COMP_MODEL_MAP = {
 };
 
 function compColorToOurs(model, cc) {
-  const m = { "黑":"深空黑色","紫":"暗紫色","银":"银色","金":"金色","原色":"原色钛金属","白色":"白色钛金属","蓝色":"蓝色钛金属","沙漠金":"沙漠色钛金属","随机颜色":"随机颜色" };
+  // Object.create(null) 防原型链污染 —— comp 颜色若叫 "toString"/"constructor" 会返回函数(属性测试 P17 反例)
+  const m = Object.assign(Object.create(null), { "黑":"深空黑色","紫":"暗紫色","银":"银色","金":"金色","原色":"原色钛金属","白色":"白色钛金属","蓝色":"蓝色钛金属","沙漠金":"沙漠色钛金属","随机颜色":"随机颜色" });
   if (cc === "黑色") {
     // 仅 Pro 系 15 起映射为黑色钛金属；标准版黑色保持「黑色」
     if (/Pro/.test(model)) {
@@ -98,18 +99,17 @@ function compColorToOurs(model, cc) {
     }
     return "黑色";
   }
-  return m[cc] !== undefined ? m[cc] : cc;
+  return typeof m[cc] === "string" ? m[cc] : cc;
 }
 
 function battRank(b) {
-  if (!b) return 2;
+  // 全序排序键: 粗档 × 1000 + 细档(首数字) —— 修复 95-98 与 99-100 同档导致的输入顺序依赖
+  if (!b) return 2000;
   if (b.includes("换电")) return 0;
   const m = String(b).match(/(\d+)/);
   const low = m ? parseInt(m[1], 10) : 85;
-  if (low < 85) return 1;
-  if (low < 90) return 2;
-  if (low < 95) return 3;
-  return 4;
+  const coarse = low < 85 ? 1 : low < 90 ? 2 : low < 95 ? 3 : 4;
+  return coarse * 1000 + low;
 }
 
 function parseCompetitorSheet(rows2d) {
