@@ -193,7 +193,7 @@ function compareAll(oursSkus, compRows) {
       ourPrice: o.price, coupon: o.coupon, ourFinal: o.final, ourBattery: o.battery || "",
       compBattery: base.battery, compDaily: base.daily, compFinal: base.final,
       diff: o.final - base.final,
-      compHasCouponCol: base.hasCouponCol,
+      compHasCouponCol: base.hasCouponCol, compCoupon: base.coupon || 0,
     };
     // 另一档对照价（若竞对有多档）
     const other = ourHi ? cs[0] : cs[cs.length - 1];
@@ -642,7 +642,7 @@ function renderDetail() {
         el("td", { class: "num" }, fmtMoney(r.ourFinal)),
         el("td", { class: "num" }, fmtMoney(r.compFinal)),
         el("td", { class: "num " + (r.diff < 0 ? "g" : r.diff > 0 ? "r" : "z") }, fmtDiff(r.diff)),
-        el("td", { class: "sm" }, r.compBattery + (r.compHasCouponCol ? "" : "·无券列")),
+        el("td", { class: "sm" }, r.compBattery + (r.compCoupon ? ` ·券¥${r.compCoupon / 100}` : "")),
         el("td", { class: "num sm " + (r.diffT2 === undefined ? "" : r.diffT2 < 0 ? "g" : r.diffT2 > 0 ? "r" : "z") }, r.diffT2 === undefined ? "—" : fmtDiff(r.diffT2)),
       ));
     }
