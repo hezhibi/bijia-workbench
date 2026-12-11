@@ -171,36 +171,86 @@ function parseCompetitorSheet(rows2d) {
 }
 
 // ---------------- 匹配与价差 ----------------
+// 口径（operator 2026-12-11 定）：颜色不参与比价。
+// 溢价色（白/银/星光）与随机色两侧同时剔除，正常色取券后价均值；
+// 每行 = 一个规格（机型×容量×成色×我方电池档），两侧均为正常色均值。
+// 防失真背景：白色两侧溢价幅度不同（竞对+100 我们+200），逐色对比会把结构性溢价误读为竞争力差距。
+const PREMIUM_COLORS = new Set(["白色钛金属", "银色", "星光色", "白色", "银白色"]);
+
+function isPremiumColor(c) {
+  if (!c) return false;
+  return PREMIUM_COLORS.has(c) || c === "随机颜色" || /随机颜色|不挑颜色/.test(c);
+}
+
+function mean(xs) { return xs.reduce((a, b) => a + b, 0) / xs.length; }
+
 function compareAll(oursSkus, compRows) {
-  // index competitor by (model,storage,cond,ourscolor)
-  const cidx = new Map();
-  for (const c of compRows) {
-    const key = [c.model, c.storage, c.cond, compColorToOurs(c.model, c.color)].join("|");
-    if (!cidx.has(key)) cidx.set(key, []);
-    cidx.get(key).push(c);
-  }
-  const rows = [];
+  // 1) 我方按规格聚合（电池档参与分组 —— 电池档对齐规则不变）
+  const oGroups = new Map(); // key: model|storage|cond|battTier → rows
   for (const o of oursSkus) {
-    const key = [o.model, o.storage, o.cond, o.color].join("|");
-    let cs = (cidx.get(key) || []).filter(c => c.color !== "随机颜色");
-    if (!cs.length) continue;
-    cs.sort((a, b) => battRank(a.battery) - battRank(b.battery));
-    // 电池档对齐：我方是「90%以上」高档 → 比竞对最高档；普通档 → 比竞对最低档
+    if (isPremiumColor(o.color)) continue; // 溢价色/随机色剔除
     const ourHi = o.battery && /9\d%/.test(o.battery);
-    const base = ourHi ? cs[cs.length - 1] : cs[0];
+    const tier = ourHi ? "hi" : "lo";
+    const key = [o.model, o.storage, o.cond, tier].join("|");
+    if (!oGroups.has(key)) oGroups.set(key, []);
+    oGroups.get(key).push(o);
+  }
+  // 2) 竞对按规格+电池档聚合（颜色映射到我们的命名后聚合，溢价色剔除）
+  const cGroups = new Map(); // key: model|storage|cond|rankKey → rows
+  for (const c of compRows) {
+    if (isPremiumColor(c.color) || isPremiumColor(compColorToOurs(c.model, c.color))) continue;
+    const key = [c.model, c.storage, c.cond].join("|");
+    if (!cGroups.has(key)) cGroups.set(key, []);
+    cGroups.get(key).push(c);
+  }
+  // 竞对每个规格内按电池档分桶，桶内取正常色均值
+  const compBySpecBatt = new Map(); // key model|storage|cond → sorted bucket array [{rank, meanFinal, meanDaily, battery, n, couponMean}]
+  for (const [key, rows2] of cGroups) {
+    const buckets = new Map();
+    for (const c of rows2) {
+      const rk = battRank(c.battery);
+      if (!buckets.has(rk)) buckets.set(rk, []);
+      buckets.get(rk).push(c);
+    }
+    const arr = [...buckets.entries()].map(([rank, rs]) => ({
+      rank,
+      meanFinal: Math.round(mean(rs.map(r => r.final))),
+      meanDaily: Math.round(mean(rs.map(r => r.daily ?? r.final))),
+      couponMean: Math.round(mean(rs.map(r => r.coupon || 0))),
+      battery: rs[0].battery || "",
+      n: rs.length,
+    })).sort((a, b) => a.rank - b.rank);
+    compBySpecBatt.set(key, arr);
+  }
+  // 3) 生成规格行
+  const rows = [];
+  for (const [key, os] of oGroups) {
+    const [model, storage, cond, tier] = key.split("|");
+    const specKey = [model, storage, cond].join("|");
+    const buckets = compBySpecBatt.get(specKey);
+    if (!buckets || !buckets.length) continue;
+    const ourHi = tier === "hi";
+    const base = ourHi ? buckets[buckets.length - 1] : buckets[0];
+    const ourMean = Math.round(mean(os.map(o => o.final)));
+    const ourPriceMean = Math.round(mean(os.map(o => o.price ?? o.final)));
     const rec = {
-      model: o.model, storage: o.storage, cond: o.cond, color: o.color,
-      ourPrice: o.price, coupon: o.coupon, ourFinal: o.final, ourBattery: o.battery || "",
-      compBattery: base.battery, compDaily: base.daily, compFinal: base.final,
-      diff: o.final - base.final,
-      compHasCouponCol: base.hasCouponCol, compCoupon: base.coupon || 0,
+      model, storage, cond,
+      color: "正常色均值", // 口径标记 —— 消费端展示用
+      colors: [...new Set(os.map(o => o.color))], // 参与均值的我方颜色（诊断用）
+      ourPrice: ourPriceMean, coupon: Math.round(mean(os.map(o => o.coupon || 0))),
+      ourFinal: ourMean, ourBattery: os[0].battery || "",
+      ourN: os.length,
+      compBattery: base.battery, compDaily: base.meanDaily, compFinal: base.meanFinal,
+      diff: ourMean - base.meanFinal,
+      compHasCouponCol: base.couponMean > 0, compCoupon: base.couponMean,
+      compN: base.n,
     };
-    // 另一档对照价（若竞对有多档）
-    const other = ourHi ? cs[0] : cs[cs.length - 1];
-    if (cs.length > 1 && other !== base) {
-      rec.compFinalT2 = other.final;
+    // 另一档对照（竞对多电池档时）
+    const other = ourHi ? buckets[0] : buckets[buckets.length - 1];
+    if (buckets.length > 1 && other !== base) {
+      rec.compFinalT2 = other.meanFinal;
       rec.compBattT2 = other.battery;
-      rec.diffT2 = o.final - other.final;
+      rec.diffT2 = ourMean - other.meanFinal;
     }
     rows.push(rec);
   }
@@ -1003,7 +1053,7 @@ function buildPostureMatrix(oursSkus, compRows) {
     oursIdx.get(k).push(o);
   }
   for (const c of compRows) {
-    if (c.color === "随机颜色") continue;
+    if (isPremiumColor(c.color)) continue;
     const k = [c.model, c.storage, c.cond].join("|");
     if (!compIdx.has(k)) compIdx.set(k, []);
     compIdx.get(k).push(c);
@@ -1096,7 +1146,7 @@ function renderPosture() {
   // ---------- 热力图 ----------
   // 辅助：竞对在该 机型×容量 下任意成色的最低价（成色错位兜底，避免误报「只我们有」）
   const compAnyCond = (model, st) => {
-    const rows = compRows.filter(c => c.model === model && c.storage === st && c.color !== "随机颜色");
+    const rows = compRows.filter(c => c.model === model && c.storage === st && !isPremiumColor(c.color));
     if (!rows.length) return null;
     const sorted = [...rows].sort((a, b) => battRank(a.battery) - battRank(b.battery));
     const lowestRank = battRank(sorted[0].battery);
@@ -1105,7 +1155,7 @@ function renderPosture() {
     return { price: best.final, cond: best.cond };
   };
   const oursAnyCond = (model, st) => {
-    const rows = oursSkus.filter(o => o.model === model && o.storage === st);
+    const rows = oursSkus.filter(o => o.model === model && o.storage === st && !isPremiumColor(o.color));
     if (!rows.length) return null;
     const best = rows.reduce((m, x) => x.final < m.final ? x : m, rows[0]);
     return { price: best.final, cond: best.cond };
@@ -1270,7 +1320,7 @@ function renderPosture() {
   // ---------- 电池口径 ----------
   const battDist = new Map();
   for (const c of compRows) {
-    if (c.color === "随机颜色") continue;
+    if (isPremiumColor(c.color)) continue;
     const k = c.model;
     if (!battDist.has(k)) battDist.set(k, new Map());
     const bd = battDist.get(k);
