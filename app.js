@@ -480,6 +480,10 @@ const el = (tag, attrs, ...children) => {
 
 let CURRENT = { compName: null, rows: [], stats: [] };
 
+function competitorNamesSorted() {
+  return Object.keys(State.competitors).sort((a, b) => (a === "鹅创" ? -1 : b === "鹅创" ? 1 : a.localeCompare(b)));
+}
+
 function computeFor(compName) {
   const comp = State.competitors[compName];
   if (!comp || !comp.latest) return null;
@@ -492,7 +496,7 @@ function renderOverview() {
   const host = $("#tab-overview");
   host.innerHTML = "";
   // 默认主竞品「鹅创」排最前，特价福利机等次级竞品在后
-  const compNames = Object.keys(State.competitors).sort((a, b) => (a === "鹅创" ? -1 : b === "鹅创" ? 1 : a.localeCompare(b)));
+  const compNames = competitorNamesSorted();
   if (!compNames.length) {
     host.append(el("div", { class: "card" }, "还没有竞品数据，请到「数据管理」上传竞品表格。"));
     return;
@@ -572,29 +576,99 @@ function kpiCard(label, val, sub, color) {
   );
 }
 
-function divergingChart(stats) {
-  const scale = 260 / 450, zeroX = 110 + 260;
-  const H = 44 * stats.length + 30;
-  const svg = [`<svg width="690" height="${H}" style="display:block;max-width:100%">`];
-  svg.push(`<line x1="${zeroX}" y1="4" x2="${zeroX}" y2="${H-24}" stroke="#8884" stroke-width="1.5"/>`);
-  for (const [v, lab] of [[-300, "-300"], [-100, "-100"], [100, "+100"], [300, "+300"]]) {
-    const x = zeroX + v * scale;
-    svg.push(`<line x1="${x}" y1="4" x2="${x}" y2="${H-24}" stroke="#8883" stroke-width="0.5" stroke-dasharray="3,3"/><text x="${x}" y="${H-10}" font-size="10" fill="#888" text-anchor="middle">${lab}</text>`);
+function estimateChartTextWidth(text, fontSize) {
+  let units = 0;
+  for (const ch of String(text)) {
+    if (/\s/.test(ch)) units += 0.36;
+    else if (/[0-9]/.test(ch)) units += 0.62;
+    else if (/[A-Za-z]/.test(ch)) units += 0.68;
+    else if (/[+\-—–]/.test(ch)) units += 0.66;
+    else units += 1;
   }
+  return units * fontSize;
+}
+
+function chartTickValues(minV, maxV) {
+  const span = Math.max(1, maxV - minV);
+  const raw = span / 5;
+  const pow = 10 ** Math.floor(Math.log10(raw));
+  const norm = raw / pow;
+  const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * pow;
+  const out = [];
+  for (let v = Math.ceil(minV / step) * step; v <= maxV + 1e-9; v += step) {
+    const rv = Math.abs(v) < step / 1000 ? 0 : Math.round(v);
+    if (rv !== 0) out.push(rv);
+  }
+  return out;
+}
+
+function divergingChartSvg(stats) {
+  const W = 760, rowH = 38, top = 8, bottom = 25;
+  if (!stats.length) return `<svg width="${W}" height="40" viewBox="0 0 ${W} 40" style="display:block;max-width:100%"></svg>`;
+  const labelFont = 12.5, valueFont = 12;
+  const maxNameW = Math.max(...stats.map(s => estimateChartTextWidth(SHORT[s.model] || s.model, labelFont)));
+  const maxValueW = Math.max(...stats.map(s => estimateChartTextWidth(fmtDiff(s.avg), valueFont)));
+  const labelW = Math.ceil(Math.max(86, Math.min(150, maxNameW + 18)));
+  const valuePad = Math.ceil(maxValueW + 10);
+  const labelX = 10 + labelW;
+  const plotX = labelX + 14 + valuePad;
+  const rightPad = 14;
+  const plotW = W - plotX - valuePad - rightPad;
+  const dataMin = Math.min(0, ...stats.map(s => Math.min(s.mn, s.avg)));
+  const dataMax = Math.max(0, ...stats.map(s => Math.max(s.mx, s.avg)));
+  const dataSpan = Math.max(1, dataMax - dataMin);
+  const pad = Math.max(20, dataSpan * 0.04);
+  const minV = dataMin - pad, maxV = dataMax + pad;
+  const negSpan = Math.max(0, -minV), posSpan = Math.max(0, maxV);
+  const scale = plotW / Math.max(1, negSpan + posSpan);
+  const zeroX = plotX + negSpan * scale;
+  const plotRight = plotX + plotW;
+  const chartBottom = top + rowH * stats.length;
+  const H = chartBottom + bottom;
+  const svg = [`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="display:block;max-width:100%" role="img" aria-label="各型号平均价差">`];
+  for (const v of chartTickValues(minV, maxV)) {
+    const x = zeroX + v * scale;
+    if (x < plotX || x > plotRight) continue;
+    svg.push(`<line x1="${x}" y1="${top}" x2="${x}" y2="${chartBottom}" stroke="#8883" stroke-width="0.5" stroke-dasharray="3,3"/><text x="${x}" y="${H-8}" font-size="10" fill="#8b93a5" text-anchor="middle">${fmtDiff(v)}</text>`);
+  }
+  svg.push(`<line x1="${zeroX}" y1="${top}" x2="${zeroX}" y2="${chartBottom}" stroke="#9ca3af" stroke-width="1.4" opacity="0.75"/>`);
   stats.forEach((s, i) => {
-    const y = 6 + i * 44;
+    const rowTop = top + i * rowH;
+    const cy = rowTop + rowH / 2;
     const bw = Math.abs(s.avg) * scale;
     const x = s.avg < 0 ? zeroX - bw : zeroX;
-    const color = s.avg < 0 ? "#22c55e" : "#ef4444";
-    svg.push(`<text x="102" y="${y+17}" font-size="12.5" fill="currentColor" text-anchor="end">${SHORT[s.model]}</text>`);
-    svg.push(`<line x1="${zeroX + s.mn * scale}" y1="${y+13}" x2="${zeroX + s.mx * scale}" y2="${y+13}" stroke="#94a3b8" stroke-width="2" opacity="0.55"/>`);
-    svg.push(`<rect x="${x}" y="${y+4}" width="${Math.max(bw, 1.5)}" height="18" rx="4" fill="${color}" opacity="0.88"/>`);
-    const tx = s.avg < 0 ? x - 6 : x + bw + 6;
-    const anchor = s.avg < 0 ? "end" : "start";
-    svg.push(`<text x="${tx}" y="${y+17}" font-size="12" font-weight="600" fill="${color}" text-anchor="${anchor}">${fmtDiff(s.avg)}</text>`);
+    const color = s.avg < 0 ? "#22c55e" : s.avg > 0 ? "#ef4444" : "#94a3b8";
+    const label = SHORT[s.model] || s.model;
+    const rangeX1 = Math.max(plotX, Math.min(plotRight, zeroX + s.mn * scale));
+    const rangeX2 = Math.max(plotX, Math.min(plotRight, zeroX + s.mx * scale));
+    svg.push(`<text x="${labelX}" y="${cy+4.5}" font-size="${labelFont}" fill="#e6e9ef" text-anchor="end">${label}</text>`);
+    svg.push(`<line x1="${rangeX1}" y1="${cy}" x2="${rangeX2}" y2="${cy}" stroke="#94a3b8" stroke-width="2" opacity="0.55"/>`);
+    svg.push(`<rect x="${x}" y="${cy-9}" width="${Math.max(bw, 1.5)}" height="18" rx="4" fill="${color}" opacity="0.92"/>`);
+    const valueLabel = fmtDiff(s.avg);
+    const valueW = estimateChartTextWidth(valueLabel, valueFont);
+    let tx, anchor, fill, halo = "";
+    if (bw >= valueW + 14) {
+      tx = x + bw - 6;
+      anchor = "end";
+      fill = "#ffffff";
+      halo = ` stroke="#0f1115" stroke-width="2.5" paint-order="stroke"`;
+    } else if (s.avg < 0) {
+      tx = x - 7;
+      anchor = "end";
+      fill = "#4ade80";
+    } else {
+      tx = x + bw + 7;
+      anchor = "start";
+      fill = s.avg > 0 ? "#f87171" : "#9ca3af";
+    }
+    svg.push(`<text x="${tx}" y="${cy+4}" font-size="${valueFont}" font-weight="700" fill="${fill}" text-anchor="${anchor}"${halo}>${valueLabel}</text>`);
   });
   svg.push("</svg>");
-  return el("div", { html: svg.join("") });
+  return svg.join("");
+}
+
+function divergingChart(stats) {
+  return el("div", { html: divergingChartSvg(stats) });
 }
 
 function winlossBars(stats) {
@@ -1100,15 +1174,36 @@ function renderPosture() {
   const host = $("#tab-posture");
   if (!host) return;
   host.innerHTML = "";
-  const comp = State.competitors["鹅创"];
-  if (!comp || !comp.latest) {
-    host.append(el("div", { class: "card" }, "还没有鹅创数据。"));
+  const compNames = competitorNamesSorted();
+  if (!compNames.length) {
+    host.append(el("div", { class: "card" }, "还没有竞品数据，请到「数据管理」上传竞品表格。"));
     return;
   }
+  if (!CURRENT.compName || !State.competitors[CURRENT.compName]) CURRENT.compName = compNames[0];
+  const sel = el("select", { id: "postureCompSel", onchange: e => { CURRENT.compName = e.target.value; renderAll(); } });
+  for (const n of compNames) {
+    const c = State.competitors[n];
+    sel.append(el("option", { value: n, selected: n === CURRENT.compName ? "" : null }, c.latest ? `${n}（${c.latest.date}）` : `${n}（未传数据）`));
+  }
+  sel.value = CURRENT.compName;
+  const compName = CURRENT.compName;
+  const comp = State.competitors[compName];
+  if (!comp || !comp.latest) {
+    host.append(
+      el("div", { class: "row-bar" }, el("label", {}, "对比竞品："), sel),
+      el("div", { class: "card" }, `「${compName}」还没有数据——到「数据管理」上传它的第一期价格表。`),
+    );
+    return;
+  }
+  host.append(el("div", { class: "row-bar" },
+    el("label", {}, "对比竞品："), sel,
+    el("span", { class: "muted" }, `竞品文件：${comp.latest.fileName || "—"} · ${comp.latest.date} · ${comp.latest.rows.length} 行`),
+  ));
   const compRows = comp.latest.rows;
   const oursSkus = State.ours.skus;
   const rows = compareAll(oursSkus, compRows);
   const matrix = buildPostureMatrix(oursSkus, compRows);
+  const hasBatteryData = compRows.some(c => c.battery && !isPremiumColor(c.color));
 
   // ---------- 头版总评 ----------
   const byModel = new Map();
@@ -1138,8 +1233,8 @@ function renderPosture() {
   const bestS = modelStats.filter(s => s.n).reduce((a, b) => !a || b.avg < a.avg ? b : a, null);
   const worstS = modelStats.filter(s => s.n).reduce((a, b) => !a || b.avg > a.avg ? b : a, null);
   host.append(el("div", { class: "posture-hero" },
-    el("h2", {}, `鹅创竞争态势 · ${comp.latest.date}`),
-    el("p", { html: `<b>总评：${winModels >= 4 ? "优势在我" : winModels >= 2 ? "互有胜负" : "承压"}。</b>12 机型中 ${winModels} 个全胜或净胜、${closeModels} 个贴身、${loseModels} 个落后${watchModels ? `、${watchModels} 个小样本观察中` : ""}。严格对齐可比 <b>${rows.length} 对</b> SKU。` }),
+    el("h2", {}, `${compName}竞争态势 · ${comp.latest.date}`),
+    el("p", { html: `<b>总评：${winModels >= 4 ? "优势在我" : winModels >= 2 ? "互有胜负" : "承压"}。</b>${POSTURE_MODEL_ORDER.length} 机型中 ${winModels} 个全胜或净胜、${closeModels} 个贴身、${loseModels} 个落后${watchModels ? `、${watchModels} 个小样本观察中` : ""}。严格对齐可比 <b>${rows.length} 对</b> SKU。` }),
     el("p", { html: bestS && worstS ? `最大王牌：<b>${POSTURE_SHORT[bestS.model]} 平均${fmtDiff(bestS.avg)}</b>；最大短板：<b>${POSTURE_SHORT[worstS.model]} 平均${fmtDiff(worstS.avg)}</b>。` : "" }),
   ));
 
@@ -1217,7 +1312,7 @@ function renderPosture() {
     return `<div class="vrow"><div class="vm">${POSTURE_SHORT[s.model]}</div><div class="vbar"><div class="vneg" style="width:${negPct}%"></div><div class="vzero" style="width:${zeroPct}%"></div><div class="vpos" style="width:${posPct}%"></div></div><div class="vn ${cls}">${fmtDiff(s.avg)}<span class="vsub">${s.neg}胜/${s.pos}负</span></div></div>`;
   });
   host.append(el("div", { class: "card" },
-    el("div", { class: "pt-title" }, "十二机型胜负全景", el("span", { class: "pt-sub" }, "严格对齐：同机型+容量+成色+颜色 · 电池档对齐（我方90+对竞对最高档）")),
+    el("div", { class: "pt-title" }, `${POSTURE_MODEL_ORDER.length} 机型胜负全景`, el("span", { class: "pt-sub" }, `严格对齐：同机型+容量+成色+颜色${hasBatteryData ? " · 电池档对齐（我方90+对竞对最高档）" : " · 该竞品未标注电池档位"}`)),
     el("div", { html: bars.join("") }),
   ));
 
@@ -1257,10 +1352,10 @@ function renderPosture() {
   const close = modelStats.filter(s => s.n >= 8 && s.avg >= -50 && s.avg <= 100 && !crush.includes(s) && !strong.includes(s));
   if (close.length) {
     const names = close.map(s => POSTURE_SHORT[s.model]).join(" / ");
-    pushCards.push({ medal: "⚔️", title: names, tag: "贴身缠斗，靠颜色与电池口径打", desc: "胜负参半的机型。赢面在颜色齐备度和电池口径，适合搭配话术主推而非价格硬刚。", cls: "ok" });
+    pushCards.push({ medal: "⚔️", title: names, tag: hasBatteryData ? "贴身缠斗，靠颜色与电池口径打" : "贴身缠斗，靠颜色与成色口径打", desc: hasBatteryData ? "胜负参半的机型。赢面在颜色齐备度和电池口径，适合搭配话术主推而非价格硬刚。" : "胜负参半的机型。赢面在颜色齐备度和成色结构，适合搭配话术主推而非价格硬刚。", cls: "ok" });
   }
   host.append(el("div", { class: "card" },
-    el("div", { class: "pt-title" }, "主推建议", el("span", { class: "pt-sub" }, `基于 ${comp.latest.date} 鹅创实价自动生成`)),
+    el("div", { class: "pt-title" }, "主推建议", el("span", { class: "pt-sub" }, `基于 ${comp.latest.date} ${compName}实价自动生成`)),
     el("div", { html: `<div class="pushgrid">${pushCards.map(c => `<div class="push ${c.cls}"><div class="pm">${c.medal}</div><div class="pt">${c.title}</div><div class="ptag">${c.tag}</div><div class="pd">${c.desc}</div></div>`).join("")}</div>` }),
   ));
 
@@ -1318,27 +1413,35 @@ function renderPosture() {
   ));
 
   // ---------- 电池口径 ----------
-  const battDist = new Map();
-  for (const c of compRows) {
-    if (isPremiumColor(c.color)) continue;
-    const k = c.model;
-    if (!battDist.has(k)) battDist.set(k, new Map());
-    const bd = battDist.get(k);
-    const b = c.battery || "无标注";
-    bd.set(b, (bd.get(b) || 0) + 1);
+  if (!hasBatteryData) {
+    host.append(el("div", { class: "card" },
+      el("div", { class: "pt-title" }, "竞对电池档位分布", el("span", { class: "pt-sub" }, "该竞品价格表未标注电池档位")),
+      el("div", { class: "muted" }, "— 没有电池字段，本页不按电池档做额外解读。"),
+    ));
+  } else {
+    const battDist = new Map();
+    for (const c of compRows) {
+      if (isPremiumColor(c.color)) continue;
+      const k = c.model;
+      if (!battDist.has(k)) battDist.set(k, new Map());
+      const bd = battDist.get(k);
+      const b = c.battery || "无标注";
+      bd.set(b, (bd.get(b) || 0) + 1);
+    }
+    const battRows = [];
+    for (const m of POSTURE_MODEL_ORDER) {
+      const bd = battDist.get(m);
+      if (!bd) continue;
+      const parts = [...bd.entries()].map(([b, n]) => `${b}×${n}`).join(" · ");
+      battRows.push(`<tr><td class="mh">${POSTURE_SHORT[m]}</td><td>${parts}</td></tr>`);
+    }
+    const hasSwappedBattery = compRows.some(c => c.battery && c.battery.includes("换电"));
+    host.append(el("div", { class: "card" },
+      el("div", { class: "pt-title" }, "竞对电池档位分布", el("span", { class: "pt-sub" }, "比价口径：我方普通档对竞对最低档，我方90+档对竞对最高档")),
+      el("div", { html: `<table class="heat">${battRows.join("")}</table>` }),
+      el("div", { class: "note" }, hasSwappedBattery ? "竞对换电机芯与我方原电口径不同——价格相当时我方实为占优。具体每档价差见「SKU 明细」的电池档对照列。" : "具体每档价差见「SKU 明细」的电池档对照列。"),
+    ));
   }
-  const battRows = [];
-  for (const m of POSTURE_MODEL_ORDER) {
-    const bd = battDist.get(m);
-    if (!bd) continue;
-    const parts = [...bd.entries()].map(([b, n]) => `${b}×${n}`).join(" · ");
-    battRows.push(`<tr><td class="mh">${POSTURE_SHORT[m]}</td><td>${parts}</td></tr>`);
-  }
-  host.append(el("div", { class: "card" },
-    el("div", { class: "pt-title" }, "竞对电池档位分布", el("span", { class: "pt-sub" }, "比价口径：我方普通档对竞对最低档，我方90+档对竞对最高档")),
-    el("div", { html: `<table class="heat">${battRows.join("")}</table>` }),
-    el("div", { class: "note" }, "竞对换电机芯与我方原电口径不同——价格相当时我方实为占优。具体每档价差见「SKU 明细」的电池档对照列。"),
-  ));
 }
 
 // ---------------- 说明页 ----------------
