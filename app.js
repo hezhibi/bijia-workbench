@@ -36,7 +36,107 @@ const FULL_MODEL_ORDER = ["iPhone 14","iPhone 14 Pro","iPhone 14 Pro Max","iPhon
 function modelRank(m) { const i = FULL_MODEL_ORDER.indexOf(m); return i === -1 ? 99 : i; }
 const SHORT = {"iPhone 14 Pro":"14 Pro","iPhone 14 Pro Max":"14 Pro Max","iPhone 15 Pro":"15 Pro","iPhone 15 Pro Max":"15 Pro Max","iPhone 16 Pro":"16 Pro","iPhone 16 Pro Max":"16 Pro Max","iPhone 14":"14","iPhone 15":"15","iPhone 16":"16","iPhone 17":"17","iPhone 17 Pro":"17 Pro","iPhone 17 Pro Max":"17 Pro Max"};
 const ST_ORDER = {"128G":0,"256G":1,"512G":2,"1TB":3};
-const COND_ORDER = {"90新":0,"95新":1,"98新":2,"99新":3,"准新":4};
+const COND_ORDER = {"":-1,"90新":0,"95新":1,"98新":2,"99新":3,"准新":4};
+
+// ---------------- 跨层规格/日期/口径契约 ----------------
+function normalizeCondText(cond) {
+  let s = String(cond || "").trim().replace(/\s+/g, " ");
+  s = s.replace(/^9新(?=($|[\/／|（(\s]))/, "90新");
+  s = s.replace(/^准新机(?=($|[\/／|（(\s]))/, "准新");
+  return s;
+}
+function normalizeCondBase(cond) {
+  const s = normalizeCondText(cond);
+  const m = s.match(/^(准新|\d+新|精品)/);
+  return m ? normalizeCondText(m[1]) : "";
+}
+function validCalendarDate(y, m, d) {
+  y = Number(y); m = Number(m); d = Number(d);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (y < 1900 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+function validDateText(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ""))) return false;
+  const [y, m, d] = String(s).split("-").map(Number);
+  return validCalendarDate(y, m, d);
+}
+function dateSortKey(s) {
+  if (!validDateText(s)) return null;
+  return Date.UTC(...String(s).split("-").map((x, i) => Number(x) - (i === 1 ? 1 : 0)));
+}
+function compareBusinessDates(a, b) {
+  const ka = dateSortKey(a), kb = dateSortKey(b);
+  if (ka === null && kb === null) return 0;
+  if (ka === null) return -1;
+  if (kb === null) return 1;
+  return ka - kb;
+}
+function oursBusinessDate(ours) {
+  return (ours && (validDateText(ours.sourceDate) ? ours.sourceDate : validDateText(ours.exportedAt) ? ours.exportedAt : null)) || "";
+}
+function normalizePriceBasis(v) {
+  return v === "paid" ? "paid" : (v === "estimated" ? "estimated" : "listed");
+}
+function rowCouponUnknown(r) {
+  return !!(r && (r.couponUnknown || normalizePriceBasis(r.priceBasis || r.compPriceBasis) !== "paid"));
+}
+function compRowsCouponStats(rows) {
+  const arr = rows || [];
+  const n = arr.length;
+  const unknown = arr.filter(rowCouponUnknown).length;
+  return { total: n, unknown, allUnknown: n > 0 && unknown === n, anyUnknown: unknown > 0 };
+}
+function priceBasisLabel(rowOrStats) {
+  const unknown = typeof rowOrStats === "boolean" ? rowOrStats : rowCouponUnknown(rowOrStats);
+  return unknown ? "挂牌参考价（券后未知）" : "券后价";
+}
+function qualityLabel(q) {
+  const s = q || "";
+  return { success: "完整", partial: "部分完整", failed: "采集失败", confirmed_empty: "确认空集" }[s] || "legacy/未标质量";
+}
+function snapshotRows(snap) { return (snap && Array.isArray(snap.rows)) ? snap.rows : []; }
+function isBadEmptySnapshot(snap) {
+  return !!snap && snapshotRows(snap).length === 0 && snap.qualityStatus !== "confirmed_empty";
+}
+function snapshotQualityRank(snap) {
+  if (!snap) return [-1, 0, 0, 0, 0, ""];
+  const qRank = { failed: 0, confirmed_empty: 1, partial: 3, success: 4 }[snap.qualityStatus] ?? 2;
+  const rows = snapshotRows(snap).length;
+  const valid = Number.isFinite(snap.validCount) ? snap.validCount : rows;
+  const total = Number.isFinite(snap.totalCount) ? snap.totalCount : Math.max(valid, 1);
+  return [qRank, rows ? 1 : 0, Number(snap.contractVersion || 0), valid, total ? valid / total : 0, String(snap.generatedAt || snap.bundleGeneratedAt || "")];
+}
+function compareSnapshotQuality(a, b) {
+  const aa = snapshotQualityRank(a), bb = snapshotQualityRank(b);
+  for (let i = 0; i < aa.length; i++) {
+    if (aa[i] > bb[i]) return 1;
+    if (aa[i] < bb[i]) return -1;
+  }
+  return 0;
+}
+function snapshotContentKey(snap) {
+  if (!snap) return "null";
+  if (snap.inputFingerprint) return String(snap.inputFingerprint);
+  const rowArr = snapshotRows(snap).slice(0, 2000);
+  const rows = rowArr.map(r => [r.model, r.color, r.storage, r.cond, r.battery, r.final, r.skuId || "", r.observedAt || ""].join("|")).join(";");
+  let h = 2166136261;
+  const text = rows + "|" + rowArr.length;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return "fnv1a:" + (h >>> 0).toString(16) + ":" + rows.length;
+}
+function snapshotIdentityKey(snap) {
+  return [snap?.date || "", snapshotContentKey(snap)].join("|");
+}
+function observedSummary(rows) {
+  const dates = [...new Set((rows || []).map(r => r.observedAt).filter(validDateText))].sort();
+  return {
+    freshCount: (rows || []).filter(r => r.fresh).length,
+    seededCount: (rows || []).filter(r => r.seededFrom || r.carriedFromState || r.reused).length,
+    min: dates[0] || "", max: dates[dates.length - 1] || "", distinct: dates.length,
+  };
+}
 
 // ---------------- 我方表解析 ----------------
 function parseOursSheet(rows2d) {
@@ -53,16 +153,20 @@ function parseOursSheet(rows2d) {
     // 电池档：'95新（电池90%以上）' → cond=95新, battery=原电90%以上（容忍缺失右括号）
     let battery = "", cond = condRaw;
     const bm = condRaw.match(/^(\d+新|准新)\s*（\s*电池\s*(\d+)%以上\s*）?\s*$/);
-    if (bm && bm[2]) { cond = bm[1]; battery = `原电${bm[2]}%以上`; }
+    if (bm && bm[2]) { cond = normalizeCondBase(bm[1]); battery = `原电${bm[2]}%以上`; }
     else {
-      const cm = condRaw.match(/^(\d+新|准新)/);
-      if (cm) cond = cm[1];
+      const cm = condRaw.match(/^(\d+新|准新机?)/);
+      if (cm) cond = normalizeCondBase(cm[1]);
     }
     const model = canonModel(String(name));
     if (!model) { errors.push(`第${i+1}行型号未识别: ${String(name).slice(0,40)}`); continue; }
     if (!color || !storage || !cond) { errors.push(`第${i+1}行规格解析失败`); continue; }
-    const coupon = couponFor(model);
-    out.push({ model, color, storage, cond, battery, price, coupon, final: price - coupon, name: String(name) });
+    // 优惠券以 Excel 第 4 列（索引 3）为准；缺失/非数值才回退系列固定券额并显式标记。
+    const couponCellMissing = r.length < 4 || r[3] === null || r[3] === undefined || r[3] === "";
+    const excelCoupon = couponCellMissing ? NaN : Number(r[3]);
+    const couponFallback = !(Number.isFinite(excelCoupon) && excelCoupon >= 0);
+    const coupon = couponFallback ? couponFor(model) : excelCoupon;
+    out.push({ model, color, storage, cond, battery, price, coupon, final: price - coupon, couponFallback, name: String(name) });
   }
   return { skus: out, errors };
 }
@@ -71,7 +175,7 @@ function parseOursSheet(rows2d) {
 function parseSpecLabel(label) {
   const m = String(label).match(/^\s*(1TB|512G|256G|128G)\s+(\d+)成?新(换电100%|原装电池(.+))?\s*$/);
   if (!m) return null;
-  const storage = m[1], cond = m[2] === "9" ? "90新" : m[2] + "新";
+  const storage = m[1], cond = normalizeCondBase(m[2] + "新");
   const tail = m[3] || "";
   let battery;
   if (tail.includes("换电")) battery = "换电100%";
@@ -104,7 +208,7 @@ function compColorToOurs(model, cc) {
 
 function battRank(b) {
   // 全序排序键: 粗档 × 1000 + 细档(首数字) —— 修复 95-98 与 99-100 同档导致的输入顺序依赖
-  if (!b) return 2000;
+  if (!b) return 9999; // 无电池信息只表示未知，不再伪装成高档电池参与双向配对
   if (b.includes("换电")) return 0;
   const m = String(b).match(/(\d+)/);
   const low = m ? parseInt(m[1], 10) : 85;
@@ -151,11 +255,15 @@ function parseCompetitorSheet(rows2d) {
         if (typeof daily !== "number" || isNaN(daily)) continue;
         const parsed = curLabel ? parseSpecLabel(curLabel) : null;
         if (!parsed) { errors.push(`第${r+1}行(${model})规格标签无法解析: ${curLabel}`); continue; }
+        const hasCoupon = (typeof couponP === "number" && !isNaN(couponP));
         out.push({
           model, color: String(color).trim(), storage: parsed.storage, cond: parsed.cond,
           battery: parsed.battery, daily,
-          final: (typeof couponP === "number" && !isNaN(couponP)) ? couponP : daily,
-          hasCouponCol: (typeof couponP === "number" && !isNaN(couponP)),
+          final: hasCoupon ? couponP : daily,
+          hasCouponCol: hasCoupon,
+          coupon: hasCoupon ? Math.max(0, daily - couponP) : 0,
+          couponUnknown: !hasCoupon,
+          priceBasis: hasCoupon ? "paid" : "listed",
         });
       }
     }
@@ -184,53 +292,127 @@ function isPremiumColor(c) {
 
 function mean(xs) { return xs.reduce((a, b) => a + b, 0) / xs.length; }
 
+function canonicalBatteryLabel(b) {
+  const raw = String(b || "").trim().replace(/\s+/g, " ");
+  if (!raw) return "";
+  if (/换电|更换新电池|新电池\s*100%/.test(raw)) return "换电100%";
+  const rangeM = raw.match(/(\d+)\s*%?\s*[-–—~～]\s*(\d+)\s*%?/);
+  const nums = rangeM ? [rangeM[1], rangeM[2]] : [...raw.matchAll(/(\d+)\s*%/g)].map(m => m[1]);
+  if (nums.length >= 2 && /[-–—~～]/.test(raw)) return `原电${nums[0]}-${nums[1]}%`;
+  if (nums.length) return `原电${nums[0]}%` + (/以上|大于|≥/.test(raw) ? "以上" : "");
+  return raw;
+}
+
+function batteryIsHigh90(b) {
+  const m = String(b || "").match(/(\d+)/);
+  return !!(m && Number(m[1]) >= 90);
+}
+
 function compareAll(oursSkus, compRows) {
-  // 1) 我方按规格聚合（电池档参与分组 —— 电池档对齐规则不变）
-  const oGroups = new Map(); // key: model|storage|cond|battTier → rows
-  for (const o of oursSkus) {
+  // 1) 我方按 型号×容量×成色 聚合，内部再分普通/90%+ 两个电池层级。
+  const oGroups = new Map(); // key: model|storage|cond → {lo:[],hi:[]}
+  for (const o0 of oursSkus) {
+    const o = { ...o0, cond: normalizeCondBase(o0.cond), battery: canonicalBatteryLabel(o0.battery) };
     if (isPremiumColor(o.color)) continue; // 溢价色/随机色剔除
-    const ourHi = o.battery && /9\d%/.test(o.battery);
-    const tier = ourHi ? "hi" : "lo";
-    const key = [o.model, o.storage, o.cond, tier].join("|");
-    if (!oGroups.has(key)) oGroups.set(key, []);
-    oGroups.get(key).push(o);
+    if (!o.model || !o.storage || !o.cond) continue;
+    const key = [o.model, o.storage, o.cond].join("|");
+    if (!oGroups.has(key)) oGroups.set(key, { lo: [], hi: [] });
+    const ourHi = batteryIsHigh90(o.battery);
+    oGroups.get(key)[ourHi ? "hi" : "lo"].push(o);
   }
-  // 2) 竞对按规格+电池档聚合（颜色映射到我们的命名后聚合，溢价色剔除）
-  const cGroups = new Map(); // key: model|storage|cond|rankKey → rows
-  for (const c of compRows) {
+
+  // 2) 竞对按 型号×容量×成色 聚合；电池档只在同规格内部排序选择。
+  //    无明确成色（cond="" / condUnknown）的记录不参与同档比价。
+  const cGroups = new Map();
+  for (const c0 of compRows) {
+    const cond = normalizeCondBase(c0.cond);
+    const c = { ...c0, cond, battery: canonicalBatteryLabel(c0.battery) };
+    if (!cond || c.condUnknown) continue;
     if (isPremiumColor(c.color) || isPremiumColor(compColorToOurs(c.model, c.color))) continue;
     const key = [c.model, c.storage, c.cond].join("|");
     if (!cGroups.has(key)) cGroups.set(key, []);
     cGroups.get(key).push(c);
   }
-  // 竞对每个规格内按电池档分桶，桶内取正常色均值
-  const compBySpecBatt = new Map(); // key model|storage|cond → sorted bucket array [{rank, meanFinal, meanDaily, battery, n, couponMean}]
+
+  const compBySpecBatt = new Map(); // specKey → sorted bucket array
   for (const [key, rows2] of cGroups) {
     const buckets = new Map();
     for (const c of rows2) {
-      const rk = battRank(c.battery);
-      if (!buckets.has(rk)) buckets.set(rk, []);
-      buckets.get(rk).push(c);
+      const bk = c.battery || "";
+      if (!buckets.has(bk)) buckets.set(bk, []);
+      buckets.get(bk).push(c);
     }
-    const arr = [...buckets.entries()].map(([rank, rs]) => ({
-      rank,
-      meanFinal: Math.round(mean(rs.map(r => r.final))),
-      meanDaily: Math.round(mean(rs.map(r => r.daily ?? r.final))),
-      couponMean: Math.round(mean(rs.map(r => r.coupon || 0))),
-      battery: rs[0].battery || "",
-      n: rs.length,
-    })).sort((a, b) => a.rank - b.rank);
+    const arr = [...buckets.entries()].map(([battery, rs]) => {
+      const unknownCount = rs.filter(rowCouponUnknown).length;
+      const observed = rs.map(r => r.observedAt).filter(validDateText).sort();
+      return {
+        battery,
+        rank: battRank(battery),
+        meanFinal: Math.round(mean(rs.map(r => r.final))),
+        meanDaily: Math.round(mean(rs.map(r => r.daily ?? r.final))),
+        couponMean: Math.round(mean(rs.map(r => r.coupon || 0))),
+        n: rs.length,
+        couponUnknown: unknownCount > 0,
+        couponUnknownCount: unknownCount,
+        priceBasis: unknownCount > 0 ? "listed" : "paid",
+        priceVia: [...new Set(rs.map(r => r.priceVia).filter(Boolean))],
+        observedMin: observed[0] || "",
+        observedMax: observed[observed.length - 1] || "",
+        freshCount: rs.filter(r => r.fresh).length,
+        seededCount: rs.filter(r => r.seededFrom || r.carriedFromState).length,
+        reusedCount: rs.filter(r => r.reused).length,
+        versions: [...new Set(rs.map(r => r.version).filter(Boolean))],
+        skuIds: [...new Set(rs.map(r => r.skuId).filter(Boolean))],
+      };
+    }).sort((a, b) => (a.rank - b.rank) || a.battery.localeCompare(b.battery, "zh"));
     compBySpecBatt.set(key, arr);
   }
-  // 3) 生成规格行
+
+  // 3) 生成规格行。
+  // strict：竞品确有多个电池档，普通档对最低档、90+档对最高档；
+  // single_bucket_ref：竞品只有一个电池档，只允许一个降级参考样本；
+  // no_battery_ref：竞品没有电池信息，按独立竞品规格只允许一个降级参考样本。
   const rows = [];
-  for (const [key, os] of oGroups) {
-    const [model, storage, cond, tier] = key.split("|");
-    const specKey = [model, storage, cond].join("|");
-    const buckets = compBySpecBatt.get(specKey);
-    if (!buckets || !buckets.length) continue;
-    const ourHi = tier === "hi";
-    const base = ourHi ? buckets[buckets.length - 1] : buckets[0];
+  function bucketMeta(rec, base) {
+    rec.compBattery = base.battery;
+    rec.compBatteryDetail = base.batteryDetail || "";
+    rec.compDaily = base.meanDaily;
+    rec.compFinal = base.meanFinal;
+    rec.diff = rec.ourFinal - base.meanFinal;
+    rec.compHasCouponCol = base.couponMean > 0;
+    rec.compCoupon = base.couponMean;
+    rec.compN = base.n;
+    rec.compPriceBasis = base.priceBasis;
+    rec.priceBasis = base.priceBasis;
+    rec.couponUnknown = !!base.couponUnknown;
+    rec.priceLabel = priceBasisLabel(rec.couponUnknown);
+    rec.compPriceVia = base.priceVia.join("/");
+    rec.compObservedAtMin = base.observedMin;
+    rec.compObservedAtMax = base.observedMax;
+    rec.compObservedAt = base.observedMin && base.observedMin === base.observedMax ? base.observedMin : (base.observedMin ? `${base.observedMin}~${base.observedMax}` : "");
+    rec.compFreshCount = base.freshCount;
+    rec.compSeededCount = base.seededCount;
+    rec.compReusedCount = base.reusedCount;
+    rec.compVersions = base.versions;
+    rec.compVersion = base.versions.join("/");
+    rec.compVersionMixed = base.versions.length > 1;
+    if (rec.compVersionMixed) {
+      rec.versionMatchLevel = "mixed_version_ref";
+      rec.versionMatchNote = "竞品同规格混入多个版本，降级参考，不作无声同版均价";
+      rec.matchDegraded = true;
+      rec.batteryMatchNote += "；版本混合参考";
+    } else if (base.versions.length === 1) {
+      const cv = base.versions[0];
+      const ov = rec.ourVersion || "";
+      rec.versionMatchLevel = ov && ov === cv ? "strict" : "single_version_ref";
+      rec.versionMatchNote = ov ? (ov === cv ? "版本严格一致" : `版本口径不同（我方${ov} / 竞品${cv}）`) : `竞品版本：${cv}；我方版本未标注`;
+    } else {
+      rec.versionMatchLevel = "no_version_ref";
+      rec.versionMatchNote = "双方版本未标注";
+    }
+    rec.compSkuIds = base.skuIds;
+  }
+  function emit(model, storage, cond, tier, os, base, level, buckets) {
     const ourMean = Math.round(mean(os.map(o => o.final)));
     const ourPriceMean = Math.round(mean(os.map(o => o.price ?? o.final)));
     const rec = {
@@ -239,20 +421,61 @@ function compareAll(oursSkus, compRows) {
       colors: [...new Set(os.map(o => o.color))], // 参与均值的我方颜色（诊断用）
       ourPrice: ourPriceMean, coupon: Math.round(mean(os.map(o => o.coupon || 0))),
       ourFinal: ourMean, ourBattery: os[0].battery || "",
+      ourBatteryTier: tier,
       ourN: os.length,
-      compBattery: base.battery, compDaily: base.meanDaily, compFinal: base.meanFinal,
-      diff: ourMean - base.meanFinal,
-      compHasCouponCol: base.couponMean > 0, compCoupon: base.couponMean,
-      compN: base.n,
+      ourVersions: [...new Set(os.map(o => o.version).filter(Boolean))],
+      ourVersion: [...new Set(os.map(o => o.version).filter(Boolean))].join("/"),
+      batteryMatchLevel: level,
+      matchDegraded: level !== "strict",
+      batteryMatchNote: level === "strict"
+        ? "电池档严格对齐"
+        : level === "single_bucket_ref"
+          ? "竞品仅单一电池档，降级参考"
+          : "竞品无电池信息，降级参考",
+      independentSampleKey: [model, storage, cond, level === "strict" ? tier : "ref"].join("|"),
     };
-    // 另一档对照（竞对多电池档时）
-    const other = ourHi ? buckets[0] : buckets[buckets.length - 1];
-    if (buckets.length > 1 && other !== base) {
-      rec.compFinalT2 = other.meanFinal;
-      rec.compBattT2 = other.battery;
-      rec.diffT2 = ourMean - other.meanFinal;
+    bucketMeta(rec, base);
+    // 另一档对照只在严格多档时有意义。
+    if (level === "strict" && buckets.length > 1) {
+      const other = tier === "hi" ? buckets[0] : buckets[buckets.length - 1];
+      if (other !== base) {
+        rec.compFinalT2 = other.meanFinal;
+        rec.compBattT2 = other.battery;
+        rec.diffT2 = ourMean - other.meanFinal;
+      }
     }
     rows.push(rec);
+  }
+
+  for (const [specKey, os2] of oGroups) {
+    const [model, storage, cond] = specKey.split("|");
+    const buckets = compBySpecBatt.get(specKey);
+    if (!buckets || !buckets.length) continue;
+    const lo = os2.lo, hi = os2.hi;
+    // 无电池信息是未知，不是一个可参与排序的“最高档/最低档”。严格多档只在真实电池桶内判定。
+    const knownBuckets = buckets.filter(b => b.battery);
+    const unknownBucket = buckets.find(b => !b.battery) || null;
+    const lowest = knownBuckets[0] || unknownBucket || buckets[0];
+    const highest = knownBuckets[knownBuckets.length - 1] || unknownBucket || buckets[buckets.length - 1];
+    const hasRealMultiBuckets = knownBuckets.length >= 2;
+    const highestIsHi = battRank(highest.battery) >= 3000 && battRank(highest.battery) < 9999;
+
+    if (hasRealMultiBuckets) {
+      if (lo.length) emit(model, storage, cond, "lo", lo, lowest, "strict", buckets);
+      // 高档只有在竞品最高档确实达到 90%+ 时才严格；否则不能伪装成严格高档匹配。
+      if (hi.length && highestIsHi) emit(model, storage, cond, "hi", hi, highest, "strict", buckets);
+      else if (hi.length && !lo.length) {
+        const level = highest.battery ? "single_bucket_ref" : "no_battery_ref";
+        emit(model, storage, cond, "hi", hi, highest, level, buckets);
+      }
+      continue;
+    }
+
+    // 单电池档/无电池：同一独立竞品规格只产出一个参考样本；优先普通档，避免双向配对虚增样本。
+    const base = buckets[0];
+    const level = base.battery ? "single_bucket_ref" : "no_battery_ref";
+    if (lo.length) emit(model, storage, cond, "lo", lo, base, level, buckets);
+    else if (hi.length) emit(model, storage, cond, "hi", hi, base, level, buckets);
   }
   return rows;
 }
@@ -264,7 +487,7 @@ function summarize(rows) {
     byModel.get(r.model).push(r);
   }
   const stats = [];
-  for (const mdl of MODEL_ORDER) {
+  for (const mdl of FULL_MODEL_ORDER) {
     const rs = byModel.get(mdl) || [];
     if (!rs.length) continue;
     const diffs = rs.map(r => r.diff);
@@ -381,6 +604,61 @@ async function unlockFlow() {
   });
 }
 
+// ---------------- 内嵌/本地快照质量合并 ----------------
+function snapshotFailedOrBadEmpty(snap) {
+  return !!snap && (snap.qualityStatus === "failed" || isBadEmptySnapshot(snap));
+}
+function snapshotUsable(snap) {
+  return !!snap && snapshotRows(snap).length > 0 && snap.qualityStatus !== "failed";
+}
+function betterSamePeriodSnapshot(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  // 先比较质量/覆盖/契约，忽略生成时间；人工上传不能仅因上传时间较新就静默压过同等自动快照。
+  const stripTime = x => ({ ...x, generatedAt: "", bundleGeneratedAt: "" });
+  const coreCmp = compareSnapshotQuality(stripTime(a), stripTime(b));
+  if (coreCmp > 0) return a;
+  if (coreCmp < 0) return b;
+  const am = a.sourceType === "manual" || a.manual === true;
+  const bm = b.sourceType === "manual" || b.manual === true;
+  if (am !== bm) return am ? b : a;
+  const cmp = compareSnapshotQuality(a, b);
+  if (cmp > 0) return a;
+  if (cmp < 0) return b;
+  return snapshotContentKey(a) >= snapshotContentKey(b) ? a : b;
+}
+function chooseLatestSnapshot(embedded, local) {
+  if (!embedded) return { winner: local || null, loser: embedded || null, reason: "only_local" };
+  if (!local) return { winner: embedded, loser: null, reason: "only_embedded" };
+  const eBad = snapshotFailedOrBadEmpty(embedded);
+  const lBad = snapshotFailedOrBadEmpty(local);
+  if (eBad && !lBad) return { winner: local, loser: embedded, reason: "embedded_bad_empty_or_failed" };
+  if (lBad && !eBad) return { winner: embedded, loser: local, reason: "local_bad_empty_or_failed" };
+  const dc = compareBusinessDates(embedded.date, local.date);
+  if (dc > 0) return { winner: embedded, loser: local, reason: "embedded_newer" };
+  if (dc < 0) {
+    // 新日期若异常缩水且非 success，不能让 older 有效快照被静默倒退覆盖。
+    const er = snapshotRows(embedded).length, lr = snapshotRows(local).length;
+    if (er > 0 && lr > 0 && lr < er * 0.5 && local.qualityStatus !== "success") {
+      return { winner: embedded, loser: local, reason: "local_newer_but_abnormal_shrink" };
+    }
+    return { winner: local, loser: embedded, reason: "local_newer" };
+  }
+  const winner = betterSamePeriodSnapshot(embedded, local);
+  return { winner, loser: winner === embedded ? local : embedded, reason: "same_period_quality" };
+}
+function mergeSnapshotHistory(entries) {
+  const byDate = new Map();
+  for (const h of entries || []) {
+    if (!h || !validDateText(h.date)) continue;
+    const cur = byDate.get(h.date);
+    byDate.set(h.date, cur ? betterSamePeriodSnapshot(cur, h) : h);
+  }
+  return [...byDate.values()]
+    .sort((a, b) => compareBusinessDates(a.date, b.date) || snapshotContentKey(a).localeCompare(snapshotContentKey(b)))
+    .slice(-30);
+}
+
 // ---------------- 应用状态 ----------------
 const State = {
   ours: null,          // {skus, exportedAt, fileName}
@@ -392,39 +670,46 @@ const State = {
     const bundle = await Crypto0.decryptJson(key, payload);
     const oursOv = await DB.get("oursOverride");
     const comps = await DB.get("competitors");
-    // 我方基线：内嵌较新则用内嵌（自动管道每日更新）；本地上传覆盖版较新则保留覆盖版
-    const embeddedOurs = { skus: bundle.ours.skus, exportedAt: bundle.ours.exportedAt, fileName: bundle.ours.fileName };
-    if (oursOv && String(oursOv.exportedAt) >= String(embeddedOurs.exportedAt)) {
-      this.ours = oursOv; this.oursIsOverride = true;
+    // 我方基线：只按真实业务日期 sourceDate/exportedAt 竞争；bundledAt 不参与版本新旧判断。
+    const embeddedOurs = {
+      skus: bundle.ours.skus,
+      sourceDate: bundle.ours.sourceDate || bundle.ours.exportedAt,
+      exportedAt: bundle.ours.exportedAt || bundle.ours.sourceDate,
+      bundledAt: bundle.ours.bundledAt,
+      fileName: bundle.ours.fileName,
+    };
+    const ovDate = oursBusinessDate(oursOv);
+    const embDate = oursBusinessDate(embeddedOurs);
+    if (oursOv && ovDate && compareBusinessDates(ovDate, embDate) >= 0) {
+      this.ours = { ...oursOv, sourceDate: ovDate, exportedAt: ovDate };
+      this.oursIsOverride = true;
     } else {
-      this.ours = embeddedOurs; this.oursIsOverride = false;
+      this.ours = embeddedOurs;
+      this.oursIsOverride = false;
     }
-    // 竞品：按竞对逐个比较内嵌与本地日期，谁新用谁；history 取并集去重
+
+    // 竞品：内嵌自动快照 vs IndexedDB 本地缓存，先做坏空/失败快照拦截，再按日期和质量合并。
     const embedded = bundle.competitors || {};
     const local = comps || {};
     const merged = {};
     for (const name of new Set([...Object.keys(embedded), ...Object.keys(local)])) {
-      const e = embedded[name], l = local[name];
-      if (e && !l) { merged[name] = e; continue; }
-      if (l && !e) { merged[name] = l; continue; }
-      const eDate = e.latest?.date || "";
-      const lDate = l.latest?.date || "";
-      const newer = eDate >= lDate ? e : l;
-      const older = eDate >= lDate ? l : e;
-      // 合并历史：两边 history + 败方的 latest（若不在胜方 history/latest 里）按日期去重
-      const seen = new Set();
-      const hist = [];
-      const pushHist = h => {
-        if (!h || !h.date) return;
-        const k = h.date + "|" + (h.rows ? h.rows.length : 0);
-        if (seen.has(k)) return;
-        seen.add(k); hist.push(h);
+      const e0 = embedded[name], l0 = local[name];
+      if (e0 && !l0) { merged[name] = { ...e0, mergeDecision: "only_embedded" }; continue; }
+      if (l0 && !e0) { merged[name] = { ...l0, mergeDecision: "only_local" }; continue; }
+      const pick = chooseLatestSnapshot(e0.latest, l0.latest);
+      const newer = pick.winner === e0.latest ? e0 : l0;
+      const older = pick.winner === e0.latest ? l0 : e0;
+      const hist = mergeSnapshotHistory([
+        ...(newer.history || []),
+        ...(older.history || []),
+        ...(older.latest && pick.loser ? [older.latest] : []),
+      ]);
+      merged[name] = {
+        ...newer,
+        latest: pick.winner,
+        history: hist,
+        mergeDecision: pick.reason,
       };
-      for (const h of (newer.history || [])) pushHist(h);
-      for (const h of (older.history || [])) pushHist(h);
-      if (older.latest && older.latest.date && older.latest.date !== newer.latest?.date) pushHist(older.latest);
-      hist.sort((a, b) => String(a.date) < String(b.date) ? -1 : 1);
-      merged[name] = { ...newer, history: hist };
     }
     this.competitors = merged;
   },
@@ -453,15 +738,41 @@ function fmtMoney(v) { return (v === null || v === undefined) ? "" : (Math.round
 function fmtDiff(v) { if (v === null || v === undefined) return ""; return (v > 0 ? "+" : "") + Math.round(v); }
 function todayStr() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`; }
 
-function guessCompDate(fileName, rows) {
-  // 从文件名猜日期：12.08 / 1208 / 12-08 / 2026-12-08
-  const m = String(fileName).match(/(\d{1,2})[.\-_](\d{1,2})/);
-  if (m) {
-    const mm = m[1].padStart(2, "0"), dd = m[2].padStart(2, "0");
-    const year = new Date().getFullYear();
-    return `${year}-${mm}-${dd}`;
+function parseDateFromFileName(fileName, defaultYear) {
+  // 优先完整年月日：2026-12-08 / 2026.12.08 / 2026/12/08 / 20261208；
+  // 再识别 12.08 / 12-08 / 1208。非法月份/日期一律返回 null，绝不参与新旧比较。
+  const s = String(fileName || "");
+  const today = new Date();
+  const year0 = Number(defaultYear) || today.getFullYear();
+  function build(y, m, d) {
+    if (!validCalendarDate(y, m, d)) return null;
+    return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
   }
-  return todayStr();
+  function crossYear(y, m, d) {
+    let out = build(y, m, d);
+    if (!out) return null;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    const now = new Date(Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()));
+    if ((dt - now) / 86400000 > 30) out = build(y - 1, m, d);
+    return out;
+  }
+  let m = s.match(/(?<![\d.\-_/])((?:19|20)\d{2})[-._/](\d{1,2})[-._/](\d{1,2})(?!\d)/);
+  if (m) return build(Number(m[1]), Number(m[2]), Number(m[3]));
+  m = s.match(/(?<!\d)((?:19|20)\d{2})(\d{2})(\d{2})(?!\d)/);
+  if (m) return build(Number(m[1]), Number(m[2]), Number(m[3]));
+  m = s.match(/(?<!\d)(\d{1,2})[-._](\d{1,2})(?!\d)/);
+  if (m) return crossYear(year0, Number(m[1]), Number(m[2]));
+  m = s.match(/(?<!\d)(\d{2})(\d{2})(?!\d)/);
+  if (m) return crossYear(year0, Number(m[1]), Number(m[2]));
+  return null;
+}
+
+function guessCompDate(fileName, rows) {
+  return parseDateFromFileName(fileName);
+}
+
+function guessOursDate(fileName) {
+  return parseDateFromFileName(fileName);
 }
 
 // ---------------- 渲染 ----------------
@@ -484,25 +795,84 @@ function competitorNamesSorted() {
   return Object.keys(State.competitors).sort((a, b) => (a === "鹅创" ? -1 : b === "鹅创" ? 1 : a.localeCompare(b)));
 }
 
+function clearCurrentDerived() {
+  CURRENT.rows = [];
+  CURRENT.stats = [];
+  CURRENT.matrix = [];
+  CURRENT.evidence = null;
+}
+
+function evaluateEvidence(rows, snapshot) {
+  const arr = rows || [];
+  const independent = new Set(arr.map(r => r.independentSampleKey || [r.model, r.storage, r.cond, r.ourBatteryTier || ""].join("|")));
+  const byModel = new Map();
+  for (const r of arr) {
+    if (!byModel.has(r.model)) byModel.set(r.model, []);
+    byModel.get(r.model).push(r);
+  }
+  const modelsWithData = byModel.size;
+  const qualifiedModels = [...byModel.values()].filter(rs => rs.length >= 8).length;
+  const coupon = compRowsCouponStats(arr);
+  const validCount = Number.isFinite(snapshot?.validCount) ? snapshot.validCount : snapshotRows(snapshot).length;
+  const totalCount = Number.isFinite(snapshot?.totalCount) ? snapshot.totalCount : validCount;
+  const sourceCoverage = totalCount ? validCount / totalCount : null;
+  const incomplete = !!snapshot?.incomplete || snapshot?.qualityStatus === "partial" || snapshot?.qualityStatus === "failed";
+  let level = "sufficient";
+  let label = "样本可用";
+  let reason = "";
+  if (!arr.length) {
+    level = "empty";
+    label = "无可比样本";
+    reason = "当前过滤条件下没有可比规格";
+  } else if (coupon.allUnknown) {
+    level = "listed_reference";
+    label = "挂牌参考（券后未知）";
+    reason = "全部竞品价格为挂牌参考价，券后未知，不作主推/调价依据";
+  } else if (arr.length < 8 || qualifiedModels < 2 || (sourceCoverage !== null && sourceCoverage < 0.5)) {
+    level = "insufficient";
+    label = "样本不足";
+    reason = `独立样本 ${independent.size}，满 8 对机型 ${qualifiedModels} 个` + (sourceCoverage !== null ? `，源覆盖 ${(sourceCoverage * 100).toFixed(0)}%` : "");
+  } else if (incomplete) {
+    level = "partial";
+    label = "部分完整数据";
+    reason = "源数据为 partial/incomplete，结论仅作行情参考";
+  }
+  return {
+    level, label, reason,
+    rows: arr.length,
+    independentSamples: independent.size,
+    modelsWithData,
+    qualifiedModels,
+    couponUnknownCount: coupon.unknown,
+    couponUnknownRows: coupon.unknown,
+    allCouponUnknown: coupon.allUnknown,
+    anyCouponUnknown: coupon.anyUnknown,
+    sourceCoverage,
+    incomplete,
+    observed: observedSummary(snapshotRows(snapshot)),
+  };
+}
+
 function computeFor(compName) {
   const comp = State.competitors[compName];
   if (!comp || !comp.latest) return null;
   const rows = compareAll(State.ours.skus, comp.latest.rows);
   const stats = summarize(rows);
-  return { rows, stats, comp };
+  const matrix = buildPostureMatrix(State.ours.skus, comp.latest.rows, rows);
+  const evidence = evaluateEvidence(rows, comp.latest);
+  return { rows, stats, matrix, evidence, comp };
 }
 
 function renderOverview() {
   const host = $("#tab-overview");
   host.innerHTML = "";
-  // 默认主竞品「鹅创」排最前，特价福利机等次级竞品在后
   const compNames = competitorNamesSorted();
   if (!compNames.length) {
+    clearCurrentDerived();
     host.append(el("div", { class: "card" }, "还没有竞品数据，请到「数据管理」上传竞品表格。"));
     return;
   }
-  // 竞品选择
-  const sel = el("select", { id: "compSel", onchange: e => { CURRENT.compName = e.target.value; renderAll(); } });
+  const sel = el("select", { id: "compSel", onchange: e => { CURRENT.compName = e.target.value; clearCurrentDerived(); renderAll(); } });
   for (const n of compNames) {
     const c = State.competitors[n];
     sel.append(el("option", { value: n, selected: n === CURRENT.compName ? "" : null }, c.latest ? `${n}（${c.latest.date}）` : `${n}（未传数据）`));
@@ -512,59 +882,74 @@ function renderOverview() {
 
   const result = computeFor(CURRENT.compName);
   if (!result) {
+    clearCurrentDerived();
     host.append(el("div", { class: "row-bar" }, sel), el("div", { class: "card" }, `「${CURRENT.compName}」还没有数据——到「数据管理」上传它的第一期价格表。`));
     return;
   }
-  const { rows, stats, comp } = result;
-  CURRENT.rows = rows; CURRENT.stats = stats;
+  const { rows, stats, comp, evidence } = result;
+  CURRENT.rows = rows;
+  CURRENT.stats = stats;
+  CURRENT.matrix = result.matrix;
+  CURRENT.evidence = evidence;
 
-  const totalN = stats.reduce((a, s) => a + s.n, 0);
+  const totalN = evidence.independentSamples;
   const totalNeg = stats.reduce((a, s) => a + s.neg, 0);
   const totalZero = stats.reduce((a, s) => a + s.zero, 0);
   const totalPos = stats.reduce((a, s) => a + s.pos, 0);
   const worst = stats.length ? stats.reduce((a, b) => a.avg > b.avg ? a : b) : null;
   const best = stats.length ? stats.reduce((a, b) => a.avg < b.avg ? a : b) : null;
+  const pct = n => totalN ? `${(n / totalN * 100).toFixed(0)}%` : "—";
+  const negLabel = evidence.anyCouponUnknown ? "我方挂牌差为负" : "我方更便宜";
+  const posLabel = evidence.anyCouponUnknown ? "我方挂牌差为正" : "我方更贵";
+  const q = comp.latest || {};
+  const obs = evidence.observed || { freshCount: 0, seededCount: 0, min: "", max: "" };
+  const ingestBits = [];
+  if (comp.lastIngest?.action) ingestBits.push(`最近入库：${comp.lastIngest.action}${comp.lastIngest.reason ? "（" + comp.lastIngest.reason + "）" : ""}`);
+  if (comp.recoveredLatestFrom?.date) ingestBits.push(`已从 ${comp.recoveredLatestFrom.replacedEmptyDate || "坏空快照"} 恢复至 ${comp.recoveredLatestFrom.date}`);
+  const qualityText = `源质量：${qualityLabel(q.qualityStatus)}${q.incomplete ? " / incomplete" : ""} · 有效 ${q.validCount ?? snapshotRows(q).length}/${q.totalCount ?? snapshotRows(q).length} · 鲜采 ${q.freshCount ?? obs.freshCount} / 历史回补或复用 ${q.seededCount ?? obs.seededCount}` + (obs.min ? ` · 真实观察日 ${obs.min}${obs.max && obs.max !== obs.min ? " ~ " + obs.max : ""}` : "");
 
-  // KPI
   const kpi = el("div", { class: "kpi-row" },
-    kpiCard("可比 SKU", totalN, `${comp.latest.date} 数据`),
-    kpiCard("我方更便宜", totalNeg, `占 ${(totalNeg/totalN*100).toFixed(0)}%`, "green"),
-    kpiCard("持平", totalZero, `占 ${(totalZero/totalN*100).toFixed(0)}%`, "gray"),
-    kpiCard("我方更贵", totalPos, `占 ${(totalPos/totalN*100).toFixed(0)}%`, totalPos > totalNeg ? "red" : "gray"),
+    kpiCard("独立可比规格", totalN, `${comp.latest.date} 数据 · 比较行 ${rows.length}`),
+    kpiCard(negLabel, totalNeg, `占 ${pct(totalNeg)}`, evidence.anyCouponUnknown ? "gray" : "green"),
+    kpiCard("持平", totalZero, `占 ${pct(totalZero)}`, "gray"),
+    kpiCard(posLabel, totalPos, `占 ${pct(totalPos)}`, !evidence.anyCouponUnknown && totalPos > totalNeg ? "red" : "gray"),
   );
   host.append(
     el("div", { class: "row-bar" },
       el("label", {}, "对比竞品："), sel,
-      el("span", { class: "muted" }, `竞品文件：${comp.latest.fileName || "—"} · 我方基线：${State.ours.exportedAt}${State.oursIsOverride ? "（已上传新版）" : "（内嵌）"}`),
+      el("span", { class: "muted" }, `竞品文件：${comp.latest.fileName || "—"} · 我方基线：${oursBusinessDate(State.ours) || State.ours.exportedAt}${State.oursIsOverride ? "（已上传新版）" : "（内嵌）"}`),
     ),
+    el("div", { class: "alert gray" }, `ℹ ${qualityText}${ingestBits.length ? "；" + ingestBits.join("；") : ""}`),
     kpi,
   );
 
-  if (worst) {
-    host.append(el("div", { class: "alert red" }, `⚠ 最大短板：${SHORT[worst.model]} 平均比 ${CURRENT.compName} 贵 ${Math.round(worst.avg)} 元（范围 ${worst.mn >= 0 ? "+" : ""}${Math.round(worst.mn)} ~ +${Math.round(worst.mx)}），${worst.pos}/${worst.n} 个 SKU 处于劣势。`));
-  }
-  if (best) {
-    host.append(el("div", { class: "alert green" }, `✓ 最强优势：${SHORT[best.model]} 平均便宜 ${Math.abs(Math.round(best.avg))} 元，${best.neg}/${best.n} 个 SKU 占优。`));
+  if (evidence.anyCouponUnknown) {
+    host.append(el("div", { class: "alert gray" }, `⚠ 价格口径：${CURRENT.compName} 存在券后未知价格${evidence.allCouponUnknown ? "（全部可比行）" : "（部分可比行）"}，下方价差只能看挂牌参考差距，严禁当作成交价优劣、主推或调价依据。`));
+  } else if (evidence.level === "insufficient" || evidence.level === "empty") {
+    host.append(el("div", { class: "alert gray" }, `⚠ ${evidence.label}：${evidence.reason}。本页不输出承压/优势等确定性结论。`));
+  } else {
+    if (worst) {
+      host.append(el("div", { class: "alert red" }, `⚠ 最大短板参考：${SHORT[worst.model]} 平均比 ${CURRENT.compName} 贵 ${Math.round(worst.avg)} 元（范围 ${worst.mn >= 0 ? "+" : ""}${Math.round(worst.mn)} ~ +${Math.round(worst.mx)}），${worst.pos}/${worst.n} 个 SKU 处于劣势。`));
+    }
+    if (best) {
+      host.append(el("div", { class: "alert green" }, `✓ 最强优势参考：${SHORT[best.model]} 平均便宜 ${Math.abs(Math.round(best.avg))} 元，${best.neg}/${best.n} 个 SKU 占优。`));
+    }
   }
 
-  // 图1：平均价差条形
-  host.append(el("h3", {}, "各型号平均价差（我方券后价 − 竞品券后价）"));
-  host.append(el("div", { class: "card" }, divergingChart(stats), el("div", { class: "note" }, "负数（绿）= 我方更便宜。14/15 系列竞品为换电 100% 机芯；16 系列取竞品最低电池档对比。")));
+  host.append(el("h3", {}, `各型号平均价差（我方券后价 − 竞品${evidence.anyCouponUnknown ? "挂牌参考价" : "券后价"}）`));
+  host.append(el("div", { class: "card" }, divergingChart(stats), el("div", { class: "note" }, "负数（绿）= 我方价格更低。颜色为两侧正常色均值；无电池/单电池档竞品只计一个降级参考样本。")));
 
-  // 图2：胜负分布
-  host.append(el("h3", {}, "胜负分布（按 SKU 计数）"));
+  host.append(el("h3", {}, "胜负分布（按独立可比规格计数）"));
   host.append(el("div", { class: "card" }, winlossBars(stats)));
 
-  // 矩阵
   host.append(el("h3", {}, "容量 × 成色 平均价差矩阵（元）"));
   host.append(el("div", { class: "card" }, matrixTable(rows)));
 
-  // 电池档提示
   const note16 = rows.some(r => r.compFinalT2);
   if (note16) {
     const t2rows = rows.filter(r => r.diffT2 !== undefined);
     const avgT2 = t2rows.reduce((a, r) => a + r.diffT2, 0) / t2rows.length;
-    host.append(el("div", { class: "note", style: "margin-top:10px" }, `提示：若对比竞品 16 系列最高电池档（90%+），价差平均 ${fmtDiff(avgT2)} 元——明细表中可逐行查看「对高档电池价差」。`));
+    host.append(el("div", { class: "note", style: "margin-top:10px" }, `提示：严格多电池档规格可在明细表查看「对另一电池档价差」；当前均值 ${fmtDiff(avgT2)} 元。`));
   }
 }
 
@@ -699,7 +1084,7 @@ function matrixTable(rows) {
   }
   const t = el("table", { class: "mt" });
   t.append(el("tr", {}, el("th", {}, "型号·容量"), ...conds.map(c => el("th", {}, c))));
-  for (const mdl of MODEL_ORDER) {
+  for (const mdl of FULL_MODEL_ORDER) {
     const storages = [...new Set(rows.filter(r => r.model === mdl).map(r => r.storage))]
       .sort((a, b) => (ST_ORDER[a] ?? 9) - (ST_ORDER[b] ?? 9));
     for (const st of storages) {
@@ -723,18 +1108,21 @@ function renderDetail() {
   host.innerHTML = "";
   if (!CURRENT.rows.length) { host.append(el("div", { class: "card" }, "暂无对比数据")); return; }
   const rows = CURRENT.rows;
+  const evidence = CURRENT.evidence || evaluateEvidence(rows, State.competitors[CURRENT.compName]?.latest);
+  const negLabel = evidence.anyCouponUnknown ? "我方挂牌差为负" : "我方更便宜";
+  const posLabel = evidence.anyCouponUnknown ? "我方挂牌差为正" : "我方更贵";
 
   // 筛选器
   const models = [...new Set(rows.map(r => r.model))];
   const storages = [...new Set(rows.map(r => r.storage))].sort((a, b) => (ST_ORDER[a] ?? 9) - (ST_ORDER[b] ?? 9));
   const conds = [...new Set(rows.map(r => r.cond))].sort((a, b) => (COND_ORDER[a] ?? 9) - (COND_ORDER[b] ?? 9));
   const fModel = el("select", {}, el("option", { value: "" }, "全部型号"), ...models.map(m => el("option", { value: m }, SHORT[m] || m)));
-  const fSt = el("select", {}, el("option", { value: "" }, "全部容量"), ...storages.map(s => el("option", { value: s }, s)));
+  const fSt = el("select", {}, el("option", { value: "" }, "全部容量"), ...storages.map(x => el("option", { value: x }, x)));
   const fCond = el("select", {}, el("option", { value: "" }, "全部成色"), ...conds.map(c => el("option", { value: c }, c)));
   const fSide = el("select", {},
     el("option", { value: "" }, "全部胜负"),
-    el("option", { value: "pos" }, "🔴 我方更贵"),
-    el("option", { value: "neg" }, "🟢 我方更便宜"),
+    el("option", { value: "pos" }, `🔴 ${posLabel}`),
+    el("option", { value: "neg" }, `🟢 ${negLabel}`),
     el("option", { value: "zero" }, "⚪ 持平"));
 
   const tableHost = el("div");
@@ -756,65 +1144,102 @@ function renderDetail() {
     tableHost.innerHTML = "";
     const t = el("table", { class: "mt detail" });
     t.append(el("tr", {},
-      ...["型号","容量","成色","颜色","我方券后","竞品券后","价差","竞品电池","对高档电池价差"].map(h => el("th", {}, h))));
+      ...["型号","容量","成色","颜色口径","我方券后","竞品价格","价差","我方电池档","竞品电池档","匹配等级","我方版本","竞品版本","版本匹配","价格口径","竞品观察日","竞对样本","严格对照另一档"].map(h => el("th", {}, h))));
     for (const r of rs) {
       t.append(el("tr", {},
         el("td", {}, SHORT[r.model] || r.model),
         el("td", {}, r.storage),
         el("td", {}, r.cond),
-        el("td", {}, r.color),
+        el("td", { class: "sm" }, r.color),
         el("td", { class: "num" }, fmtMoney(r.ourFinal)),
         el("td", { class: "num" }, fmtMoney(r.compFinal)),
         el("td", { class: "num " + (r.diff < 0 ? "g" : r.diff > 0 ? "r" : "z") }, fmtDiff(r.diff)),
-        el("td", { class: "sm" }, r.compBattery + (r.compCoupon ? ` ·券¥${r.compCoupon / 100}` : "")),
-        el("td", { class: "num sm " + (r.diffT2 === undefined ? "" : r.diffT2 < 0 ? "g" : r.diffT2 > 0 ? "r" : "z") }, r.diffT2 === undefined ? "—" : fmtDiff(r.diffT2)),
+        el("td", { class: "sm" }, r.ourBattery || "无标注"),
+        el("td", { class: "sm" }, (r.compBattery || "无电池信息") + (r.compCoupon ? ` ·券¥${r.compCoupon}` : "")),
+        el("td", { class: "sm" }, `${r.batteryMatchLevel}${r.matchDegraded ? "（降级）" : ""}`),
+        el("td", { class: "sm" }, r.ourVersion || "未标注"),
+        el("td", { class: "sm" }, r.compVersion || "无版本信息"),
+        el("td", { class: "sm" }, r.versionMatchLevel || "no_version_ref"),
+        el("td", { class: "sm" }, r.priceLabel || priceBasisLabel(r)),
+        el("td", { class: "sm" }, r.compObservedAt || "未知"),
+        el("td", { class: "num sm" }, String(r.compN ?? "—")),
+        el("td", { class: "num sm " + (r.diffT2 === undefined ? "" : r.diffT2 < 0 ? "g" : r.diffT2 > 0 ? "r" : "z") }, r.diffT2 === undefined ? "—" : `${fmtDiff(r.diffT2)}（${r.compBattT2 || ""}）`),
       ));
     }
-    tableHost.append(el("div", { class: "muted", style: "margin:6px 0" }, `共 ${rs.length} 行`), t);
+    tableHost.append(el("div", { class: "muted", style: "margin:6px 0" }, `共 ${rs.length} 行（筛选视图）；统计母体始终是未筛选的 ${rows.length} 行 / ${evidence.independentSamples} 个独立样本`), t);
   };
   for (const f of [fModel, fSt, fCond, fSide]) f.addEventListener("change", redraw);
   redraw();
 
-  const btnCsv = el("button", { class: "btn", onclick: () => exportCsv(rows) }, "导出 CSV");
-  const btnMd = el("button", { class: "btn", onclick: () => exportMarkdown() }, "复制 Markdown 报告");
+  const btnCsv = el("button", { class: "btn", onclick: () => exportCsv(rows, CURRENT.compName) }, "导出 CSV");
+  const btnMd = el("button", { class: "btn", onclick: () => exportMarkdown(CURRENT.compName) }, "复制 Markdown 报告");
   host.append(
+    el("div", { class: "alert gray" }, `ℹ 明细口径：同机型+容量+成色、两侧正常色均值对比；竞品价格列为「${evidence.anyCouponUnknown ? "挂牌参考价（券后未知）" : "券后价"}」。匹配等级 strict / single_bucket_ref / no_battery_ref 会直接展示。`),
     el("div", { class: "row-bar wrap" }, fModel, fSt, fCond, fSide, el("span", { style: "flex:1" }), btnCsv, btnMd),
     tableHost,
   );
 }
 
-function exportCsv(rows) {
-  const head = "型号,容量,成色,颜色,我方挂牌价,优惠券,我方券后价,竞品电池档,竞品日常价,竞品券后价,价差,竞品高档电池券后,对高档价差";
-  const lines = rows.map(r => [r.model, r.storage, r.cond, r.color, r.ourPrice, r.coupon, r.ourFinal, r.compBattery, r.compDaily, r.compFinal, r.diff, r.compFinalT2 ?? "", r.diffT2 ?? ""].join(","));
-  const blob = new Blob(["﻿" + head + "\n" + lines.join("\n")], { type: "text/csv" });
-  const a = el("a", { href: URL.createObjectURL(blob), download: `比价明细_${CURRENT.compName}_${todayStr()}.csv` });
+function csvCell(v) {
+  const x = String(v ?? "");
+  return /[",\n]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x;
+}
+
+function csvReport(rows, compName = CURRENT.compName) {
+  const head = [
+    "竞品","竞品期次","型号","容量","成色","颜色口径","我方挂牌价","我方优惠券","我方券后价","我方电池档",
+    "竞品日常价","竞品价格","价差","竞品电池档","电池匹配等级","我方版本","竞品版本","版本匹配等级","竞品价格口径","竞品券","竞品观察日起","竞品观察日止","竞对样本数","另一档竞品价格","另一档价差"
+  ].join(",");
+  const comp = State.competitors[compName];
+  const date = comp?.latest?.date || "";
+  const lines = rows.map(r => [
+    compName, date, r.model, r.storage, r.cond, r.color, r.ourPrice, r.coupon, r.ourFinal, r.ourBattery || "无标注",
+    r.compDaily, r.compFinal, r.diff, r.compBattery || "无电池信息", r.batteryMatchLevel, r.ourVersion || "未标注", r.compVersion || "无版本信息", r.versionMatchLevel || "no_version_ref", r.priceLabel || priceBasisLabel(r), r.compCoupon ?? "",
+    r.compObservedAtMin || "", r.compObservedAtMax || "", r.compN ?? "", r.compFinalT2 ?? "", r.diffT2 ?? ""
+  ].map(csvCell).join(","));
+  return head + "\n" + lines.join("\n");
+}
+
+function exportCsv(rows, compName = CURRENT.compName) {
+  const blob = new Blob(["﻿" + csvReport(rows, compName)], { type: "text/csv" });
+  const a = el("a", { href: URL.createObjectURL(blob), download: `比价明细_${compName}_${todayStr()}.csv` });
   a.click();
 }
 
-function exportMarkdown() {
-  const compName = CURRENT.compName;
+function markdownReport(compName) {
   const comp = State.competitors[compName];
+  if (!comp || !comp.latest) return "";
+  // 摘要/导出必须绑定目标竞品独立计算，绝不串读全局 CURRENT。
+  const rows = compareAll(State.ours.skus, comp.latest.rows || []);
+  const stats = summarize(rows);
+  const evidence = evaluateEvidence(rows, comp.latest);
   const lines = [];
   lines.push(`# 比价分析报告 · ${compName} · ${comp.latest.date}`);
   lines.push("");
-  lines.push(`> 我方基线：${State.ours.exportedAt}（券后价=挂牌价−优惠券：14/15系−400，16系−600，17PM−600，17/17Pro不减）`);
-  lines.push(`> 价差 = 我方券后价 − 竞品券后价；负数=我方更便宜`);
+  lines.push(`> 我方基线：${oursBusinessDate(State.ours) || State.ours.exportedAt}（${State.ours.fileName || "内嵌/上传价表"}）；导出范围：${POSTURE_MODEL_ORDER.length} 个机型全量可比母体`);
+  lines.push(`> 价差 = 我方券后价 − ${evidence.anyCouponUnknown ? "竞品挂牌参考价（券后未知）" : "竞品券后价"}；负数=我方更低。竞品文件：${comp.latest.fileName || "—"}`);
+  lines.push(`> 统计母体：独立可比规格 ${evidence.independentSamples} 个 / 比较行 ${rows.length} 行；源质量 ${qualityLabel(comp.latest.qualityStatus)}${comp.latest.incomplete ? "（incomplete）" : ""}；证据等级：${evidence.label}${evidence.reason ? "（" + evidence.reason + "）" : ""}`);
   lines.push("");
-  lines.push(`| 型号 | 可比SKU | 我方便宜 | 持平 | 我方贵 | 平均价差 | 区间 |`);
+  lines.push(`| 型号 | 可比规格 | ${evidence.anyCouponUnknown ? "挂牌差为负" : "我方更低"} | 持平 | ${evidence.anyCouponUnknown ? "挂牌差为正" : "我方更高"} | 平均价差 | 区间 |`);
   lines.push(`|---|---|---|---|---|---|---|`);
-  for (const s of CURRENT.stats) {
-    lines.push(`| ${s.model} | ${s.n} | ${s.neg} | ${s.zero} | ${s.pos} | ${fmtDiff(s.avg)} | ${fmtDiff(s.mn)}~${fmtDiff(s.mx)} |`);
+  for (const x of stats) {
+    lines.push(`| ${x.model} | ${x.n} | ${x.neg} | ${x.zero} | ${x.pos} | ${fmtDiff(x.avg)} | ${fmtDiff(x.mn)}~${fmtDiff(x.mx)} |`);
   }
   lines.push("");
   lines.push(`## SKU 明细`);
   lines.push("");
-  lines.push(`| 型号 | 容量 | 成色 | 颜色 | 我方券后 | 竞品券后 | 价差 | 竞品电池 |`);
-  lines.push(`|---|---|---|---|---|---|---|---|`);
-  const sorted = [...CURRENT.rows].sort((a, b) => modelRank(a.model) - modelRank(b.model) || b.diff - a.diff);
+  lines.push(`| 型号 | 容量 | 成色 | 颜色口径 | 我方券后 | 竞品价格 | 价差 | 我方电池档 | 竞品电池档 | 匹配等级 | 我方版本 | 竞品版本 | 版本匹配 | 价格口径 | 竞品观察日 |`);
+  lines.push(`|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|`);
+  const sorted = [...rows].sort((a, b) => modelRank(a.model) - modelRank(b.model) || (ST_ORDER[a.storage] ?? 9) - (ST_ORDER[b.storage] ?? 9) || (COND_ORDER[a.cond] ?? 9) - (COND_ORDER[b.cond] ?? 9) || b.diff - a.diff);
   for (const r of sorted) {
-    lines.push(`| ${r.model} | ${r.storage} | ${r.cond} | ${r.color} | ${r.ourFinal} | ${r.compFinal} | ${fmtDiff(r.diff)} | ${r.compBattery} |`);
+    lines.push(`| ${r.model} | ${r.storage} | ${r.cond} | ${r.color} | ${r.ourFinal} | ${r.compFinal} | ${fmtDiff(r.diff)} | ${r.ourBattery || "无标注"} | ${r.compBattery || "无电池信息"} | ${r.batteryMatchLevel} | ${r.ourVersion || "未标注"} | ${r.compVersion || "无版本信息"} | ${r.versionMatchLevel || "no_version_ref"} | ${r.priceLabel || priceBasisLabel(r)} | ${r.compObservedAt || "未知"} |`);
   }
-  navigator.clipboard.writeText(lines.join("\n")).then(() => toast("Markdown 已复制到剪贴板"));
+  return lines.join("\n");
+}
+
+function exportMarkdown(compName = CURRENT.compName) {
+  const text = markdownReport(compName);
+  navigator.clipboard.writeText(text).then(() => toast(`Markdown 已复制到剪贴板（${compName}）`));
 }
 
 // ---------------- 数据管理 ----------------
@@ -825,17 +1250,18 @@ function renderData() {
   // 我方价格卡
   const oursCard = el("div", { class: "card" },
     el("h4", {}, "① 我方价格表（基线）"),
-    el("div", { class: "muted" }, `当前版本：${State.ours.exportedAt} · ${State.ours.skus.length} 个 SKU · 来源：${State.ours.fileName}${State.oursIsOverride ? "（上传覆盖版）" : "（内嵌基线）"}`),
+    el("div", { class: "muted" }, `当前版本：${State.ours.exportedAt || "日期未知"} · ${State.ours.skus.length} 个 SKU · 来源：${State.ours.fileName}${State.oursIsOverride ? "（上传覆盖版）" : "（内嵌基线）"}`),
     el("div", { class: "muted", style: "margin:4px 0 10px" }, "价格不变时无需任何操作；有变动时上传新的抖店导出表即替换。"),
     uploadZone("ours", "上传我方价格表（productExport xlsx）", async file => {
       try {
         const rows2d = await readXlsx(file);
         const { skus, errors } = parseOursSheet(rows2d);
         if (skus.length < 50) { toast(`只解析到 ${skus.length} 个 SKU，疑似文件不对，未替换`, true); return; }
-        State.ours = { skus, exportedAt: todayStr(), fileName: file.name };
+        const bizDate = guessOursDate(file.name);
+        State.ours = { skus, sourceDate: bizDate, exportedAt: bizDate, sourceDateUnknown: !bizDate, uploadedAt: new Date().toISOString(), fileName: file.name };
         State.oursIsOverride = true;
         await State.saveOurs();
-        toast(`已替换我方价格表：${skus.length} 个 SKU` + (errors.length ? `（${errors.length} 行跳过）` : ""));
+        toast(`已替换我方价格表：${skus.length} 个 SKU` + (errors.length ? `（${errors.length} 行跳过）` : "") + (bizDate ? "" : "；文件名无日期，本次仅临时使用，刷新后不会压过有日期的内嵌基线"));
         renderAll();
         syncAfterUpload("ours", null, file, skus.length);
       } catch (e) { toast("解析失败：" + e.message, true); }
@@ -858,8 +1284,16 @@ function renderData() {
           const { rows, errors, warnings } = parseCompetitorSheet(rows2d);
           if (rows.length < 30) { toast(`只解析到 ${rows.length} 行，疑似文件格式不对，未收录`, true); return; }
           const date = guessCompDate(file.name, rows);
+          if (!date) { toast("文件名里没有可识别的合法日期（支持 2026-12-08 / 12.08 / 1208），未收录", true); return; }
+          const rows2 = rows.map(r => ({ ...r, priceBasis: r.priceBasis || "paid", couponUnknown: !!r.couponUnknown, observedAt: r.observedAt || date }));
           if (c.latest) (c.history = c.history || []).push(c.latest);
-          c.latest = { date, fileName: file.name, rows, errors, warnings };
+          c.latest = {
+            date, fileName: file.name, rows: rows2, errors, warnings,
+            qualityStatus: "partial", incomplete: true,
+            freshCount: rows2.length, seededCount: 0, validCount: rows2.length, totalCount: rows2.length,
+            inputFingerprint: "manual:" + snapshotContentKey({ rows: rows2 }),
+            generatedAt: new Date().toISOString(), sourceType: "manual", uploadedAt: new Date().toISOString(),
+          };
           await State.saveComps();
           toast(`已收录「${name}」${date} 数据：${rows.length} 行` + (warnings && warnings.length ? " ⚠" + warnings[0] : ""));
           renderAll();
@@ -972,29 +1406,8 @@ function utf8ToB64(str) {
 }
 
 function buildSummaryMd(compName) {
-  const comp = State.competitors[compName];
-  if (!comp || !comp.latest) return "";
-  const lines = [];
-  lines.push(`# 比价分析 · ${compName} · ${comp.latest.date}`);
-  lines.push("");
-  lines.push(`> 自动生成于比价工作台。我方基线：${State.ours.exportedAt}（${State.ours.fileName}）`);
-  lines.push(`> 价差 = 我方券后价 − 竞品券后价；负数=我方更便宜。竞品文件：${comp.latest.fileName || "—"}`);
-  lines.push("");
-  lines.push(`| 型号 | 可比SKU | 我方便宜 | 持平 | 我方贵 | 平均价差 | 区间 |`);
-  lines.push(`|---|---|---|---|---|---|---|`);
-  for (const s of CURRENT.stats) {
-    lines.push(`| ${s.model} | ${s.n} | ${s.neg} | ${s.zero} | ${s.pos} | ${fmtDiff(s.avg)} | ${fmtDiff(s.mn)}~${fmtDiff(s.mx)} |`);
-  }
-  lines.push("");
-  lines.push("## SKU 明细");
-  lines.push("");
-  lines.push("| 型号 | 容量 | 成色 | 颜色 | 我方券后 | 竞品券后 | 价差 | 竞品电池 |");
-  lines.push("|---|---|---|---|---|---|---|---|");
-  const sorted = [...CURRENT.rows].sort((a, b) => modelRank(a.model) - modelRank(b.model) || (ST_ORDER[a.storage] ?? 9) - (ST_ORDER[b.storage] ?? 9) || (COND_ORDER[a.cond] ?? 9) - (COND_ORDER[b.cond] ?? 9) || b.diff - a.diff);
-  for (const r of sorted) {
-    lines.push(`| ${r.model} | ${r.storage} | ${r.cond} | ${r.color} | ${r.ourFinal} | ${r.compFinal} | ${fmtDiff(r.diff)} | ${r.compBattery} |`);
-  }
-  return lines.join("\n");
+  // 知识库摘要必须绑定上传目标竞品重新计算；绝不读取全局 CURRENT 造成串源。
+  return markdownReport(compName);
 }
 
 async function kbSync(payload) {
@@ -1044,7 +1457,7 @@ async function syncAfterUpload(type, compName, file, rowsCount) {
       source: "bijia-workbench",
       type, competitor: compName, date,
       fileName: file.name, rowsCount, fileB64,
-      oursBaseline: { exportedAt: State.ours.exportedAt, fileName: State.ours.fileName, skuCount: State.ours.skus.length },
+      oursBaseline: { sourceDate: oursBusinessDate(State.ours), exportedAt: State.ours.exportedAt, fileName: State.ours.fileName, skuCount: State.ours.skus.length },
       summaryMd: type === "competitor" ? buildSummaryMd(compName) : null,
       oursSkus: type === "ours" ? State.ours.skus : null,
       compRows: type === "competitor" ? State.competitors[compName].latest.rows : null,
@@ -1118,20 +1531,30 @@ function postureDiffBg(d) {
   return "rgba(239,68,68,.15)";
 }
 
-// 规格矩阵：机型×容量×成色 → 双方最低价/覆盖状态
-function buildPostureMatrix(oursSkus, compRows) {
-  const oursIdx = new Map(), compIdx = new Map();
-  for (const o of oursSkus) {
-    const k = [o.model, o.storage, o.cond].join("|");
-    if (!oursIdx.has(k)) oursIdx.set(k, []);
-    oursIdx.get(k).push(o);
+// 规格矩阵：机型×容量×成色 → 双方规格均值/最低价/覆盖状态。
+// 竞品侧过滤与 compareAll 完全一致：同色映射、剔除溢价/随机色、无成色记录不参与同档覆盖。
+function buildPostureMatrix(oursSkus, compRows, cmpRows = []) {
+  const oursIdx = new Map(), compIdx = new Map(), compRawIdx = new Map(), cmpIdx = new Map();
+  function add(map, key, row) {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(row);
   }
-  for (const c of compRows) {
-    if (isPremiumColor(c.color)) continue;
-    const k = [c.model, c.storage, c.cond].join("|");
-    if (!compIdx.has(k)) compIdx.set(k, []);
-    compIdx.get(k).push(c);
+  for (const o0 of oursSkus) {
+    const o = { ...o0, cond: normalizeCondBase(o0.cond), battery: canonicalBatteryLabel(o0.battery) };
+    if (isPremiumColor(o.color) || !o.cond) continue;
+    add(oursIdx, [o.model, o.storage, o.cond].join("|"), o);
   }
+  for (const c0 of compRows || []) {
+    const cond = normalizeCondBase(c0.cond);
+    const c = { ...c0, cond, battery: canonicalBatteryLabel(c0.battery) };
+    if (isPremiumColor(c.color) || isPremiumColor(compColorToOurs(c.model, c.color))) continue;
+    if (!c.model || !c.storage) continue;
+    add(compRawIdx, [c.model, c.storage, c.cond || "<未知成色>"].join("|"), c);
+    if (!cond || c.condUnknown) continue;
+    add(compIdx, [c.model, c.storage, cond].join("|"), c);
+  }
+  for (const r of cmpRows || []) add(cmpIdx, [r.model, r.storage, r.cond].join("|"), r);
+
   const matrix = [];
   for (const model of POSTURE_MODEL_ORDER) {
     const keys = new Set();
@@ -1145,29 +1568,45 @@ function buildPostureMatrix(oursSkus, compRows) {
       const [, st, cd] = k.split("|");
       const oo = oursIdx.get(k) || [];
       const cc = compIdx.get(k) || [];
-      // 竞对同规格多电池档时取最低档价（口径对齐 compareAll）
-      const cheapest = arr => arr.reduce((m, x) => {
-        const v = x.final;
-        return v < m ? v : m;
-      }, Infinity);
+      const rr = cmpIdx.get(k) || [];
+      const rawKeysSameCell = [...compRawIdx.keys()].filter(x => x.startsWith(model + "|" + st + "|"));
+      const rawRows = rawKeysSameCell.flatMap(x => compRawIdx.get(x) || []);
+      const compHasUnknownOnly = !cc.length && rawRows.length > 0;
       const ourMin = oo.length ? Math.min(...oo.map(x => x.final)) : null;
-      // 竞对：先按电池档排序取最低档里的最低价
-      let compMin = null;
-      if (cc.length) {
-        const sortedCc = [...cc].sort((a, b) => battRank(a.battery) - battRank(b.battery));
-        const lowestRank = battRank(sortedCc[0].battery);
-        const lows = sortedCc.filter(c => battRank(c.battery) === lowestRank);
-        compMin = Math.min(...lows.map(x => x.final));
-      }
+      const compMin = cc.length ? Math.min(...cc.map(x => x.final)) : null;
+      const ourMean = oo.length ? Math.round(mean(oo.map(x => x.final))) : null;
+      const compMean = cc.length ? Math.round(mean(cc.map(x => x.final))) : null;
+      const cmpMeanDiff = rr.length ? mean(rr.map(x => x.diff)) : null;
+      const cmpMinDiff = rr.length ? Math.min(...rr.map(x => x.diff)) : null;
       matrix.push({
         model, storage: st, cond: cd,
-        ourN: oo.length, compN: cc.length, ourMin, compMin,
-        diff: (ourMin !== null && compMin !== null) ? ourMin - compMin : null,
-        coverage: oo.length && cc.length ? "both" : (oo.length ? "ours_only" : "comp_only"),
+        ourN: oo.length, compN: cc.length, cmpN: rr.length,
+        ourMin, compMin, ourMean, compMean,
+        diff: cmpMeanDiff, diffMean: cmpMeanDiff, diffMin: cmpMinDiff,
+        priceBasis: rr.some(r => rowCouponUnknown(r)) ? "listed" : "paid",
+        couponUnknown: rr.some(r => rowCouponUnknown(r)),
+        batteryMatchLevels: [...new Set(rr.map(r => r.batteryMatchLevel))],
+        compBatteries: [...new Set(cc.map(c => c.battery || "无电池信息"))],
+        compObservedMin: (cc.map(c => c.observedAt).filter(validDateText).sort()[0] || ""),
+        compObservedMax: (cc.map(c => c.observedAt).filter(validDateText).sort().slice(-1)[0] || ""),
+        compUnknownOnly: compHasUnknownOnly,
+        coverage: oo.length && cc.length ? "both" : (oo.length ? (compHasUnknownOnly ? "ours_uncertain" : "ours_only") : (cc.length ? "comp_only" : (compHasUnknownOnly ? "unknown" : "empty"))),
       });
     }
   }
   return matrix;
+}
+
+function decidePostureVerdict(rows, evidence, winModels, loseModels) {
+  if (!rows.length) return { verdict: "无可比样本", sub: "当前没有同机型+容量+成色的可比规格", canConclude: false };
+  if (evidence.anyCouponUnknown) return { verdict: "挂牌参考（券后未知）", sub: "存在券后未知价格，不作主推/调价依据", canConclude: false };
+  if (evidence.level === "insufficient" || evidence.level === "empty") return { verdict: "样本不足", sub: evidence.reason || "样本覆盖不足", canConclude: false };
+  const canConclude = evidence.level === "sufficient" || evidence.level === "partial";
+  if (!canConclude) return { verdict: "样本不足", sub: evidence.reason || "样本覆盖不足", canConclude: false };
+  if (loseModels >= 4 && winModels === 0) return { verdict: "承压风险", sub: "多个足样本机型平均落后，需要逐格复核", canConclude: true };
+  if (winModels >= 4) return { verdict: "优势参考", sub: "多个足样本机型平均领先；仍只是当前快照参考", canConclude: true };
+  if (winModels >= 2 || loseModels >= 2) return { verdict: "互有胜负", sub: "足样本机型胜负分散", canConclude: true };
+  return { verdict: "贴身竞争", sub: "足样本机型多数在贴身区间", canConclude: true };
 }
 
 function renderPosture() {
@@ -1176,11 +1615,12 @@ function renderPosture() {
   host.innerHTML = "";
   const compNames = competitorNamesSorted();
   if (!compNames.length) {
+    clearCurrentDerived();
     host.append(el("div", { class: "card" }, "还没有竞品数据，请到「数据管理」上传竞品表格。"));
     return;
   }
   if (!CURRENT.compName || !State.competitors[CURRENT.compName]) CURRENT.compName = compNames[0];
-  const sel = el("select", { id: "postureCompSel", onchange: e => { CURRENT.compName = e.target.value; renderAll(); } });
+  const sel = el("select", { id: "postureCompSel", onchange: e => { CURRENT.compName = e.target.value; clearCurrentDerived(); renderAll(); } });
   for (const n of compNames) {
     const c = State.competitors[n];
     sel.append(el("option", { value: n, selected: n === CURRENT.compName ? "" : null }, c.latest ? `${n}（${c.latest.date}）` : `${n}（未传数据）`));
@@ -1189,23 +1629,38 @@ function renderPosture() {
   const compName = CURRENT.compName;
   const comp = State.competitors[compName];
   if (!comp || !comp.latest) {
+    clearCurrentDerived();
     host.append(
       el("div", { class: "row-bar" }, el("label", {}, "对比竞品："), sel),
       el("div", { class: "card" }, `「${compName}」还没有数据——到「数据管理」上传它的第一期价格表。`),
     );
     return;
   }
+  const result = computeFor(compName);
+  if (!result) {
+    clearCurrentDerived();
+    host.append(el("div", { class: "row-bar" }, el("label", {}, "对比竞品："), sel), el("div", { class: "card" }, "暂无可用快照"));
+    return;
+  }
+  const { rows, matrix, evidence } = result;
+  CURRENT.rows = rows;
+  CURRENT.stats = result.stats;
+  CURRENT.matrix = matrix;
+  CURRENT.evidence = evidence;
+  const compRows = comp.latest.rows || [];
+  const oursSkus = State.ours.skus;
+  const q = comp.latest;
+  const dataIncomplete = q.qualityStatus !== "success" || !!q.incomplete;
+  const priceWord = evidence.anyCouponUnknown ? "挂牌差" : "价差";
+  const compPriceWord = evidence.anyCouponUnknown ? "竞品挂牌参考价（券后未知）" : "竞品券后价";
+
   host.append(el("div", { class: "row-bar" },
     el("label", {}, "对比竞品："), sel,
-    el("span", { class: "muted" }, `竞品文件：${comp.latest.fileName || "—"} · ${comp.latest.date} · ${comp.latest.rows.length} 行`),
+    el("span", { class: "muted" }, `竞品文件：${q.fileName || "—"} · ${q.date} · ${snapshotRows(q).length} 行 · ${qualityLabel(q.qualityStatus)}`),
   ));
-  const compRows = comp.latest.rows;
-  const oursSkus = State.ours.skus;
-  const rows = compareAll(oursSkus, compRows);
-  const matrix = buildPostureMatrix(oursSkus, compRows);
-  const hasBatteryData = compRows.some(c => c.battery && !isPremiumColor(c.color));
+  host.append(el("div", { class: "alert gray" }, `ℹ 真实观察日分布：鲜采 ${evidence.observed.freshCount} / 历史回补或复用 ${evidence.observed.seededCount}${evidence.observed.min ? ` · ${evidence.observed.min}${evidence.observed.max !== evidence.observed.min ? " ~ " + evidence.observed.max : ""}` : ""}；价格口径：${compPriceWord}。`));
 
-  // ---------- 头版总评 ----------
+  // ---------- 头版总评：与总览/明细同一 compareAll 母体 ----------
   const byModel = new Map();
   for (const r of rows) {
     if (!byModel.has(r.model)) byModel.set(r.model, []);
@@ -1214,201 +1669,156 @@ function renderPosture() {
   const modelStats = [];
   for (const mdl of POSTURE_MODEL_ORDER) {
     const rs = byModel.get(mdl) || [];
-    if (!rs.length) { modelStats.push({ model: mdl, n: 0 }); continue; }
+    if (!rs.length) { modelStats.push({ model: mdl, n: 0, neg: 0, zero: 0, pos: 0, avg: null, mn: null, mx: null }); continue; }
     const diffs = rs.map(r => r.diff);
     modelStats.push({
       model: mdl, n: rs.length,
       neg: diffs.filter(d => d < 0).length,
       zero: diffs.filter(d => d === 0).length,
       pos: diffs.filter(d => d > 0).length,
-      avg: diffs.reduce((a, b) => a + b, 0) / diffs.length,
-      mn: Math.min(...diffs), mx: Math.max(...diffs),
+      avg: mean(diffs), mn: Math.min(...diffs), mx: Math.max(...diffs),
     });
   }
-  // 小样本（<8 对）不贴胜负标签，归入「观察」
-  const winModels = modelStats.filter(s => s.n >= 8 && s.avg < -50).length;
-  const closeModels = modelStats.filter(s => s.n >= 8 && s.avg >= -50 && s.avg <= 100).length;
-  const loseModels = modelStats.filter(s => s.n >= 8 && s.avg > 100).length;
-  const watchModels = modelStats.filter(s => s.n > 0 && s.n < 8).length;
-  const bestS = modelStats.filter(s => s.n).reduce((a, b) => !a || b.avg < a.avg ? b : a, null);
-  const worstS = modelStats.filter(s => s.n).reduce((a, b) => !a || b.avg > a.avg ? b : a, null);
+  const qualified = modelStats.filter(x => x.n >= 8);
+  const winModels = qualified.filter(x => x.avg < -50).length;
+  const closeModels = qualified.filter(x => x.avg >= -50 && x.avg <= 100).length;
+  const loseModels = qualified.filter(x => x.avg > 100).length;
+  const watchModels = modelStats.filter(x => x.n > 0 && x.n < 8).length;
+  const verdictInfo = decidePostureVerdict(rows, evidence, winModels, loseModels);
+  const canConclude = verdictInfo.canConclude;
+  const verdict = verdictInfo.verdict;
+  const verdictSub = verdictInfo.sub;
+  const bestS = qualified.length ? qualified.reduce((a, b) => b.avg < a.avg ? b : a) : null;
+  const worstS = qualified.length ? qualified.reduce((a, b) => b.avg > a.avg ? b : a) : null;
   host.append(el("div", { class: "posture-hero" },
-    el("h2", {}, `${compName}竞争态势 · ${comp.latest.date}`),
-    el("p", { html: `<b>总评：${winModels >= 4 ? "优势在我" : winModels >= 2 ? "互有胜负" : "承压"}。</b>${POSTURE_MODEL_ORDER.length} 机型中 ${winModels} 个全胜或净胜、${closeModels} 个贴身、${loseModels} 个落后${watchModels ? `、${watchModels} 个小样本观察中` : ""}。严格对齐可比 <b>${rows.length} 对</b> SKU。` }),
-    el("p", { html: bestS && worstS ? `最大王牌：<b>${POSTURE_SHORT[bestS.model]} 平均${fmtDiff(bestS.avg)}</b>；最大短板：<b>${POSTURE_SHORT[worstS.model]} 平均${fmtDiff(worstS.avg)}</b>。` : "" }),
+    el("h2", {}, `${compName}竞争态势 · ${q.date}`),
+    el("p", { html: `<b>总评：${verdict}。</b>${verdictSub}。${POSTURE_MODEL_ORDER.length} 机型中 ${winModels} 个领先参考、${closeModels} 个贴身、${loseModels} 个落后参考${watchModels ? `、${watchModels} 个小样本观察中` : ""}。独立可比规格 <b>${evidence.independentSamples}</b> 个（比较行 ${rows.length}）。` }),
+    el("p", { html: canConclude && bestS && worstS ? `最大王牌参考：<b>${POSTURE_SHORT[bestS.model]} 平均${fmtDiff(bestS.avg)}（n=${bestS.n}）</b>；最大短板参考：<b>${POSTURE_SHORT[worstS.model]} 平均${fmtDiff(worstS.avg)}（n=${worstS.n}）</b>。` : "最大王牌/最大短板：样本或券口径不足，不输出。" }),
   ));
 
   // ---------- 热力图 ----------
-  // 辅助：竞对在该 机型×容量 下任意成色的最低价（成色错位兜底，避免误报「只我们有」）
+  const normalCompRows = compRows.filter(c => !isPremiumColor(c.color) && !isPremiumColor(compColorToOurs(c.model, c.color)));
   const compAnyCond = (model, st) => {
-    const rows = compRows.filter(c => c.model === model && c.storage === st && !isPremiumColor(c.color));
-    if (!rows.length) return null;
-    const sorted = [...rows].sort((a, b) => battRank(a.battery) - battRank(b.battery));
-    const lowestRank = battRank(sorted[0].battery);
-    const lows = sorted.filter(c => battRank(c.battery) === lowestRank);
-    const best = lows.reduce((m, x) => x.final < m.final ? x : m, lows[0]);
-    return { price: best.final, cond: best.cond };
+    const arr = normalCompRows.filter(c => c.model === model && c.storage === st && normalizeCondBase(c.cond) && !c.condUnknown);
+    if (!arr.length) return null;
+    const best = arr.reduce((m, x) => x.final < m.final ? x : m, arr[0]);
+    return { price: best.final, cond: normalizeCondBase(best.cond), rows: arr.length, unknown: arr.some(rowCouponUnknown) };
   };
   const oursAnyCond = (model, st) => {
-    const rows = oursSkus.filter(o => o.model === model && o.storage === st && !isPremiumColor(o.color));
-    if (!rows.length) return null;
-    const best = rows.reduce((m, x) => x.final < m.final ? x : m, rows[0]);
-    return { price: best.final, cond: best.cond };
+    const arr = oursSkus.filter(o => o.model === model && o.storage === st && !isPremiumColor(o.color));
+    if (!arr.length) return null;
+    const best = arr.reduce((m, x) => x.final < m.final ? x : m, arr[0]);
+    return { price: best.final, cond: normalizeCondBase(best.cond), rows: arr.length };
   };
   const storages = ["128G", "256G", "512G", "1TB", "2TB"];
   const heatRows = [];
+  function uncertainCell(text = "未采到 / 数据不完整") {
+    return `<td class="empty"><div class="cv">${text}</div><div class="cp">不可推定无货</div></td>`;
+  }
   for (const m of POSTURE_MODEL_ORDER) {
     const cells = [];
     for (const st of storages) {
       const cell = matrix.find(x => x.model === m && x.storage === st && x.cond === "95新");
       const compAny = compAnyCond(m, st);
       const oursAny = oursAnyCond(m, st);
-      if (!cell) {
-        // 双方都没有 95新这一档 —— 但可能其他成色有货
-        if (compAny && !oursAny) {
-          cells.push(`<td class="dangerzone"><div class="cv">竞对${compAny.cond}</div><div class="cp">¥${compAny.price}（我们无货）</div></td>`);
-        } else if (!compAny && oursAny) {
-          cells.push(`<td class="whitespace"><div class="cv">只我们有</div><div class="cp">¥${oursAny.price}</div></td>`);
-        } else if (compAny && oursAny) {
-          // 双方都有货但都不是95新 —— 异档对照
-          const d = oursAny.price - compAny.price;
-          cells.push(`<td style="background:${postureDiffBg(d)}"><div class="cd" style="color:${postureDiffColor(d)}">${fmtDiff(d)}</div><div class="cp">${oursAny.cond}¥${oursAny.price} vs ${compAny.cond}¥${compAny.price}</div></td>`);
-        } else {
-          cells.push('<td class="empty">—</td>');
-        }
+      if (cell && cell.coverage === "both") {
+        const d = cell.diff;
+        const basis = cell.couponUnknown ? "挂牌差" : "规格均值差";
+        cells.push(`<td style="background:${postureDiffBg(d)}"><div class="cd" style="color:${postureDiffColor(d)}">${fmtDiff(d)}</div><div class="cp">${basis} · 我方¥${cell.ourMean} vs 竞对¥${cell.compMean}</div><div class="cp">${cell.compBatteries.join("/") || "无电池信息"}</div></td>`);
         continue;
       }
-      if (cell.coverage === "ours_only") {
-        // 我方有95新，竞对没有——但竞对可能有其他成色（成色错位情报，不是空白）
-        if (compAny) {
-          const d = cell.ourMin - compAny.price;
-          cells.push(`<td style="background:${postureDiffBg(d)}"><div class="cd" style="color:${postureDiffColor(d)}">${fmtDiff(d)}</div><div class="cp">95新¥${cell.ourMin} vs ${compAny.cond}¥${compAny.price}</div></td>`);
-        } else {
-          cells.push(`<td class="whitespace"><div class="cv">只我们有</div><div class="cp">¥${cell.ourMin}</div></td>`);
-        }
-      } else if (cell.coverage === "comp_only") {
-        if (oursAny) {
-          const d = oursAny.price - cell.compMin;
-          cells.push(`<td style="background:${postureDiffBg(d)}"><div class="cd" style="color:${postureDiffColor(d)}">${fmtDiff(d)}</div><div class="cp">${oursAny.cond}¥${oursAny.price} vs 95新¥${cell.compMin}</div></td>`);
-        } else {
-          cells.push(`<td class="dangerzone"><div class="cv">只竞对有</div><div class="cp">¥${cell.compMin}</div></td>`);
-        }
+      if (cell && (cell.coverage === "ours_uncertain" || cell.coverage === "unknown")) { cells.push(uncertainCell()); continue; }
+      if (compAny && oursAny) {
+        // 双方都有有效记录但不是同成色同档：只做异成色参考，不给红绿主推结论。
+        const d = oursAny.price - compAny.price;
+        const basis = compAny.unknown ? "异成色挂牌参考" : "异成色参考";
+        cells.push(`<td class="empty"><div class="cd" style="color:var(--muted)">${fmtDiff(d)}</div><div class="cp">${basis}</div><div class="cp">${oursAny.cond}¥${oursAny.price} vs ${compAny.cond}¥${compAny.price}</div></td>`);
+      } else if (!compAny && oursAny) {
+        cells.push(dataIncomplete ? uncertainCell() : `<td class="whitespace"><div class="cv">竞对未覆盖</div><div class="cp">我方¥${oursAny.price}（仅完整采集可判）</div></td>`);
+      } else if (compAny && !oursAny) {
+        cells.push(dataIncomplete ? uncertainCell() : `<td class="dangerzone"><div class="cv">我方未覆盖</div><div class="cp">竞对${compAny.cond}¥${compAny.price}（仅完整采集可判）</div></td>`);
       } else {
-        cells.push(`<td style="background:${postureDiffBg(cell.diff)}"><div class="cd" style="color:${postureDiffColor(cell.diff)}">${fmtDiff(cell.diff)}</div><div class="cp">¥${cell.ourMin} vs ¥${cell.compMin}</div></td>`);
+        cells.push('<td class="empty">—</td>');
       }
     }
     heatRows.push(`<tr><td class="mh">${POSTURE_SHORT[m]}</td>${cells.join("")}</tr>`);
   }
   host.append(el("div", { class: "card" },
-    el("div", { class: "pt-title" }, "机型 × 容量 价差热力图", el("span", { class: "pt-sub" }, "95新主力规格 · 双方最低价对最低价 · 负（绿）= 我方便宜")),
-    el("div", { html: `<table class="heat"><tr><th></th>${storages.map(s => `<th>${s}</th>`).join("")}</tr>${heatRows.join("")}</table>` }),
-    el("div", { class: "note" }, "空格 = 双方都没有该规格。异档格（如「95新¥x vs 90新¥y」）= 竞对没有同成色、用相邻成色对照——竞对低成色低价抢客的情报。「只我们有」= 竞对该容量完全无货。点击「SKU 明细」逐格深挖。"),
+    el("div", { class: "pt-title" }, "机型 × 容量 价差热力图", el("span", { class: "pt-sub" }, `95新主力规格 · 同机型+容量+成色的两侧正常色规格均值对比 · 负（绿）= 我方${priceWord}更低`)),
+    el("div", { html: `<table class="heat"><tr><th></th>${storages.map(x => `<th>${x}</th>`).join("")}</tr>${heatRows.join("")}</table>` }),
+    el("div", { class: "note" }, `空格 = 双方都没有有效同档记录。「异成色参考」不参与同档红绿胜负；源数据为 partial/failed/incomplete 时显示「未采到/数据不完整」，绝不把采集缺失解释为竞对无货或我方独占。` ),
   ));
 
   // ---------- 胜负全景 ----------
-  const bars = modelStats.filter(s => s.n).map(s => {
-    const negPct = s.neg / s.n * 100, zeroPct = s.zero / s.n * 100, posPct = s.pos / s.n * 100;
-    const cls = s.avg < -50 ? "good" : s.avg <= 0 ? "ok" : s.avg <= 100 ? "warn" : "bad";
-    return `<div class="vrow"><div class="vm">${POSTURE_SHORT[s.model]}</div><div class="vbar"><div class="vneg" style="width:${negPct}%"></div><div class="vzero" style="width:${zeroPct}%"></div><div class="vpos" style="width:${posPct}%"></div></div><div class="vn ${cls}">${fmtDiff(s.avg)}<span class="vsub">${s.neg}胜/${s.pos}负</span></div></div>`;
+  const bars = modelStats.filter(x => x.n).map(x => {
+    const negPct = x.n ? x.neg / x.n * 100 : 0, zeroPct = x.n ? x.zero / x.n * 100 : 0, posPct = x.n ? x.pos / x.n * 100 : 0;
+    const cls = x.avg < -50 ? "good" : x.avg <= 0 ? "ok" : x.avg <= 100 ? "warn" : "bad";
+    return `<div class="vrow"><div class="vm">${POSTURE_SHORT[x.model]}</div><div class="vbar"><div class="vneg" style="width:${negPct}%"></div><div class="vzero" style="width:${zeroPct}%"></div><div class="vpos" style="width:${posPct}%"></div></div><div class="vn ${cls}">${fmtDiff(x.avg)}<span class="vsub">${x.neg}胜/${x.pos}负 n=${x.n}</span></div></div>`;
   });
+  const hasBatteryData = compRows.some(c => c.battery && !isPremiumColor(c.color));
   host.append(el("div", { class: "card" },
-    el("div", { class: "pt-title" }, `${POSTURE_MODEL_ORDER.length} 机型胜负全景`, el("span", { class: "pt-sub" }, `严格对齐：同机型+容量+成色+颜色${hasBatteryData ? " · 电池档对齐（我方90+对竞对最高档）" : " · 该竞品未标注电池档位"}`)),
+    el("div", { class: "pt-title" }, `${POSTURE_MODEL_ORDER.length} 机型胜负全景`, el("span", { class: "pt-sub" }, `真实口径：同机型+容量+成色，两侧正常色均值对比${hasBatteryData ? "；严格多电池档才按电池档对齐，单档/无电池只作降级参考" : "；该竞品未标注电池档位"}`)),
     el("div", { html: bars.join("") }),
   ));
 
-  // ---------- 主推建议（数据驱动生成） ----------
+  // ---------- 主推建议 ----------
   const pushCards = [];
-  // 全胜机型聚合：pos=0 且样本足够
-  const crush = modelStats.filter(s => s.n >= 8 && s.pos === 0 && s.avg < 0);
-  if (crush.length) {
-    // 按系列分组（14 系一起说）
-    const s14 = crush.filter(s => s.model.includes("14"));
-    const sRest = crush.filter(s => !s.model.includes("14"));
-    if (s14.length) {
-      const comp14all = s14.flatMap(s => compRows.filter(c => c.model === s.model));
-      const comp14hd = comp14all.filter(c => c.battery && c.battery.includes("换电")).length;
-      const allN = s14.reduce((a, s) => a + s.n, 0);
-      const avgAll = s14.reduce((a, s) => a + s.avg * s.n, 0) / allN;
-      pushCards.push({
-        medal: "🥇", title: "iPhone 14 全系（含 Pro/PM）", tag: "全面碾压，无一败阵",
-        desc: `${allN}/${allN} 对全胜，平均便宜 ¥${Math.abs(Math.round(avgAll))}。` +
-          (comp14hd > comp14all.length * 0.5 ? "竞对 14 系多为换电 100% 机芯、我们是原电——价格更低还口径更优，话术可直接打「同价买原电」。" : ""),
-        cls: "good",
-      });
-    }
-    for (const s of sRest) {
-      pushCards.push({
-        medal: "🥇", title: POSTURE_SHORT[s.model] + " 全系", tag: "全胜零败",
-        desc: `${s.n}/${s.n} 对全胜，平均便宜 ¥${Math.abs(Math.round(s.avg))}。`, cls: "good",
-      });
-    }
-  }
-  // 净胜但有败阵的机型（断层优势）
-  const strong = modelStats.filter(s => s.n >= 8 && s.avg < -150 && s.pos > 0 && !crush.includes(s));
-  for (const s of strong) {
-    pushCards.push({ medal: "🥈", title: POSTURE_SHORT[s.model], tag: "断层优势", desc: `平均便宜 ¥${Math.abs(Math.round(s.avg))}，最大单规格差 ¥${Math.abs(Math.round(s.mn))}。${s.neg}胜/${s.pos}负，胜面远大于负。`, cls: "good" });
-  }
-  // 贴身机聚合
-  const close = modelStats.filter(s => s.n >= 8 && s.avg >= -50 && s.avg <= 100 && !crush.includes(s) && !strong.includes(s));
-  if (close.length) {
-    const names = close.map(s => POSTURE_SHORT[s.model]).join(" / ");
-    pushCards.push({ medal: "⚔️", title: names, tag: hasBatteryData ? "贴身缠斗，靠颜色与电池口径打" : "贴身缠斗，靠颜色与成色口径打", desc: hasBatteryData ? "胜负参半的机型。赢面在颜色齐备度和电池口径，适合搭配话术主推而非价格硬刚。" : "胜负参半的机型。赢面在颜色齐备度和成色结构，适合搭配话术主推而非价格硬刚。", cls: "ok" });
+  if (!canConclude) {
+    pushCards.push({ medal: "ℹ", title: "不作主推 / 调价依据", tag: evidence.anyCouponUnknown ? "挂牌参考（券后未知）" : "样本不足", desc: evidence.anyCouponUnknown ? "该竞品存在券后未知价，只能比较挂牌参考差，严禁输出确定性主推、全胜或调价结论。" : evidence.reason || "样本覆盖不足。", cls: "ok" });
+  } else {
+    const crush = modelStats.filter(x => x.n >= 8 && x.neg === x.n && x.n > 0);
+    for (const x of crush) pushCards.push({ medal: "🥇", title: POSTURE_SHORT[x.model] + " 全系", tag: "全胜参考", desc: `${x.n}/${x.n} 个独立样本均为我方更低，平均低 ¥${Math.abs(Math.round(x.avg))}。`, cls: "good" });
+    const strong = modelStats.filter(x => x.n >= 8 && x.avg < -150 && x.pos > 0 && !crush.includes(x));
+    for (const x of strong) pushCards.push({ medal: "🥈", title: POSTURE_SHORT[x.model], tag: "优势参考", desc: `平均低 ¥${Math.abs(Math.round(x.avg))}，${x.neg}胜/${x.pos}负，仍需看局部负差。`, cls: "good" });
+    const close = modelStats.filter(x => x.n >= 8 && x.avg >= -50 && x.avg <= 100 && !crush.includes(x) && !strong.includes(x));
+    if (close.length) pushCards.push({ medal: "⚔️", title: close.map(x => POSTURE_SHORT[x.model]).join(" / "), tag: "贴身缠斗", desc: "胜负参半的足样本机型，适合逐格看明细而不是整体调价。", cls: "ok" });
+    if (!pushCards.length) pushCards.push({ medal: "ℹ", title: "暂无明确主推机型", tag: "观察", desc: "没有满足满 8 个独立样本且方向明确的机型。", cls: "ok" });
   }
   host.append(el("div", { class: "card" },
-    el("div", { class: "pt-title" }, "主推建议", el("span", { class: "pt-sub" }, `基于 ${comp.latest.date} ${compName}实价自动生成`)),
+    el("div", { class: "pt-title" }, "主推建议", el("span", { class: "pt-sub" }, `基于 ${q.date} ${compName} ${evidence.anyCouponUnknown ? "挂牌参考价（券后未知）" : "券后价"}生成`)),
     el("div", { html: `<div class="pushgrid">${pushCards.map(c => `<div class="push ${c.cls}"><div class="pm">${c.medal}</div><div class="pt">${c.title}</div><div class="ptag">${c.tag}</div><div class="pd">${c.desc}</div></div>`).join("")}</div>` }),
   ));
 
   // ---------- 警戒清单 ----------
   const warns = [];
-  // 系统性落后：样本足够且全负
-  const sysLose = modelStats.filter(s => s.n >= 8 && s.neg === 0 && s.avg > 100);
-  for (const s of sysLose) {
-    warns.push({ title: s.model, diff: fmtDiff(s.avg), tag: "系统性落后", desc: `${s.n}/${s.n} 对全负，非偶然。非走量款可不硬拼，或复查我方定价。` });
-  }
-  // 小样本高价差：归为观察而非定论
-  const smallLose = modelStats.filter(s => s.n > 0 && s.n < 8 && s.avg > 100);
-  if (smallLose.length) {
-    const names = smallLose.map(s => `${POSTURE_SHORT[s.model]}（${s.n}对 ${fmtDiff(s.avg)}）`).join("、");
-    warns.push({ title: "小样本落后", diff: "观察中", tag: "样本不足，不妄动", desc: `${names}。竞对在这些机型货极稀，可能是引流价而非主力成交价——建议连续观察数日再决定是否调价。` });
-  }
-  // 胜负参半但峰值大的机型
-  const partial = modelStats.filter(s => s.n >= 8 && s.pos > 0 && s.neg > 0 && s.mx >= 150);
-  for (const s of partial) {
-    warns.push({ title: `${s.model} 部分规格`, diff: `峰值 ${fmtDiff(s.mx)}`, tag: "局部失守", desc: `同机型 ${s.neg}胜${s.pos}负——颗粒度问题，建议逐格看明细表调整，不要整体动价。` });
-  }
-  // 规格空缺：按 机型×容量 任意成色口径判定（成色错位不算空缺）
-  const gapSet = new Map();
-  for (const m of matrix) {
-    const key = m.model + "|" + m.storage;
-    if (!gapSet.has(key)) gapSet.set(key, { model: m.model, storage: m.storage, ours: false, comp: false, compConds: new Set() });
-    const g = gapSet.get(key);
-    if (m.ourN) g.ours = true;
-    if (m.compN) { g.comp = true; g.compConds.add(m.cond); }
-  }
-  const realGaps = [...gapSet.values()].filter(g => g.comp && !g.ours);
-  if (realGaps.length) {
-    const list = realGaps.map(g => `${POSTURE_SHORT[g.model]} ${g.storage}`).join("、");
-    warns.push({ title: "规格空缺", diff: `${realGaps.length} 格`, tag: "竞对有货我们没货", desc: `${list}。竞对在有货的地方我们没有，就是白送的订单——评估是否补货。` });
+  if (canConclude) {
+    const sysLose = modelStats.filter(x => x.n >= 8 && x.pos === x.n && x.n > 0 && x.avg > 100);
+    for (const x of sysLose) warns.push({ title: x.model, diff: fmtDiff(x.avg), tag: "系统性落后参考", desc: `${x.n}/${x.n} 个独立样本均为我方更高，建议复查定价或货况。` });
+    const smallLose = modelStats.filter(x => x.n > 0 && x.n < 8 && x.avg > 100);
+    if (smallLose.length) warns.push({ title: "小样本落后", diff: "观察中", tag: "样本不足，不妄动", desc: smallLose.map(x => `${POSTURE_SHORT[x.model]}（${x.n}对 ${fmtDiff(x.avg)}）`).join("、") + "。样本不足，不据此调价。" });
+    const partial = modelStats.filter(x => x.n >= 8 && x.pos > 0 && x.neg > 0 && x.mx >= 150);
+    for (const x of partial) warns.push({ title: `${x.model} 部分规格`, diff: `峰值 ${fmtDiff(x.mx)}`, tag: "局部失守参考", desc: `同机型 ${x.neg}胜${x.pos}负，建议逐格看明细，不要整体动价。` });
+  } else {
+    warns.push({ title: "结论保护", diff: "—", tag: evidence.anyCouponUnknown ? "券后未知" : "样本不足", desc: "当前快照不满足确定性警戒结论条件，仅展示事实分布。" });
   }
   if (warns.length) {
     host.append(el("div", { class: "card" },
-      el("div", { class: "pt-title" }, "警戒清单", el("span", { class: "pt-sub" }, "竞对占优或需要决策的位置")),
+      el("div", { class: "pt-title" }, "警戒清单", el("span", { class: "pt-sub" }, "只基于足样本且券口径明确的数据")),
       el("div", { html: warns.map(w => `<div class="wrow"><div class="wt">${w.title}</div><div class="wd2">${w.diff}</div><div class="wtg">${w.tag}</div><div class="wdesc">${w.desc}</div></div>`).join("") }),
     ));
   }
 
-  // ---------- 覆盖版图（机型×容量 任意成色口径） ----------
-  const gapList = [...gapSet.values()];
+  // ---------- 覆盖版图：partial/failed 时不可推定缺货/独占 ----------
+  const coverageKeys = new Map();
+  for (const m0 of matrix) {
+    const key = m0.model + "|" + m0.storage;
+    if (!coverageKeys.has(key)) coverageKeys.set(key, { model: m0.model, storage: m0.storage, ours: false, comp: false, uncertain: false });
+    const g = coverageKeys.get(key);
+    if (m0.ourN) g.ours = true;
+    if (m0.compN) g.comp = true;
+    if (m0.compUnknownOnly || m0.coverage === "unknown" || m0.coverage === "ours_uncertain") g.uncertain = true;
+  }
+  const gapList = [...coverageKeys.values()];
   const bothN = gapList.filter(g => g.comp && g.ours).length;
-  const oursOnlyN = gapList.filter(g => !g.comp && g.ours).length;
-  const compOnlyN2 = realGaps.length;
+  const uncertainN = dataIncomplete ? gapList.filter(g => (g.ours && !g.comp) || (g.comp && !g.ours) || g.uncertain).length : 0;
+  const oursOnlyN = !dataIncomplete ? gapList.filter(g => !g.comp && g.ours).length : 0;
+  const compOnlyN = !dataIncomplete ? gapList.filter(g => g.comp && !g.ours).length : 0;
   host.append(el("div", { class: "card" },
-    el("div", { class: "pt-title" }, "规格覆盖版图", el("span", { class: "pt-sub" }, `机型×容量 共 ${gapList.length} 格 · 任意成色有货即算覆盖`)),
+    el("div", { class: "pt-title" }, "规格覆盖版图", el("span", { class: "pt-sub" }, `机型×容量 共 ${gapList.length} 格 · ${dataIncomplete ? "源数据不完整，覆盖缺失不可推定为无货/独占" : "完整采集下按任意成色有货计覆盖"}`)),
     el("div", { html: `<div class="covrow">
       <div class="covstat"><div class="bignum">${bothN}</div><div class="biglabel">交锋格<br><span class="mut">双方同场竞技</span></div></div>
-      <div class="covstat"><div class="bignum green">${oursOnlyN}</div><div class="biglabel">独占格<br><span class="mut">竞对没有的规格</span></div></div>
-      <div class="covstat"><div class="bignum red">${compOnlyN2}</div><div class="biglabel">空缺格<br><span class="mut">我们没货的规格</span></div></div>
+      <div class="covstat"><div class="bignum ${dataIncomplete ? "" : "green"}">${dataIncomplete ? uncertainN : oursOnlyN}</div><div class="biglabel">${dataIncomplete ? "覆盖未知格" : "竞对未覆盖格"}<br><span class="mut">${dataIncomplete ? "未采到/不完整，不可推定" : "仅完整采集可判"}</span></div></div>
+      <div class="covstat"><div class="bignum ${dataIncomplete ? "" : "red"}">${dataIncomplete ? "—" : compOnlyN}</div><div class="biglabel">${dataIncomplete ? "空缺不可判" : "我方未覆盖格"}<br><span class="mut">${dataIncomplete ? "源不完整" : "仅完整采集可判"}</span></div></div>
     </div>` }),
   ));
 
@@ -1416,16 +1826,15 @@ function renderPosture() {
   if (!hasBatteryData) {
     host.append(el("div", { class: "card" },
       el("div", { class: "pt-title" }, "竞对电池档位分布", el("span", { class: "pt-sub" }, "该竞品价格表未标注电池档位")),
-      el("div", { class: "muted" }, "— 没有电池字段，本页不按电池档做额外解读。"),
+      el("div", { class: "muted" }, "— 无电池信息统一按 no_battery_ref 降级参考，独立样本不虚增。"),
     ));
   } else {
     const battDist = new Map();
-    for (const c of compRows) {
-      if (isPremiumColor(c.color)) continue;
-      const k = c.model;
-      if (!battDist.has(k)) battDist.set(k, new Map());
-      const bd = battDist.get(k);
-      const b = c.battery || "无标注";
+    for (const c of normalCompRows) {
+      if (!normalizeCondBase(c.cond) || c.condUnknown) continue;
+      if (!battDist.has(c.model)) battDist.set(c.model, new Map());
+      const bd = battDist.get(c.model);
+      const b = canonicalBatteryLabel(c.battery) || "无标注";
       bd.set(b, (bd.get(b) || 0) + 1);
     }
     const battRows = [];
@@ -1435,11 +1844,13 @@ function renderPosture() {
       const parts = [...bd.entries()].map(([b, n]) => `${b}×${n}`).join(" · ");
       battRows.push(`<tr><td class="mh">${POSTURE_SHORT[m]}</td><td>${parts}</td></tr>`);
     }
-    const hasSwappedBattery = compRows.some(c => c.battery && c.battery.includes("换电"));
+    const strictN = rows.filter(r => r.batteryMatchLevel === "strict").length;
+    const singleN = rows.filter(r => r.batteryMatchLevel === "single_bucket_ref").length;
+    const noN = rows.filter(r => r.batteryMatchLevel === "no_battery_ref").length;
     host.append(el("div", { class: "card" },
-      el("div", { class: "pt-title" }, "竞对电池档位分布", el("span", { class: "pt-sub" }, "比价口径：我方普通档对竞对最低档，我方90+档对竞对最高档")),
+      el("div", { class: "pt-title" }, "竞对电池档位分布", el("span", { class: "pt-sub" }, `匹配等级：strict ${strictN} / single_bucket_ref ${singleN} / no_battery_ref ${noN}`)),
       el("div", { html: `<table class="heat">${battRows.join("")}</table>` }),
-      el("div", { class: "note" }, hasSwappedBattery ? "竞对换电机芯与我方原电口径不同——价格相当时我方实为占优。具体每档价差见「SKU 明细」的电池档对照列。" : "具体每档价差见「SKU 明细」的电池档对照列。"),
+      el("div", { class: "note" }, "strict 只在我方普通/90+ 与竞品多电池档真实对齐时成立；竞品仅一个电池档或无电池信息时只计一个降级参考样本，明细表会展示双方电池口径与真实观察日。"),
     ));
   }
 }
@@ -1458,18 +1869,18 @@ function renderHelp() {
     </ol>
     <h4>口径说明（重要）</h4>
     <ul style="line-height:1.9;padding-left:20px">
-      <li>我方券后价 = 挂牌价 − 优惠券（14/15 系列减 400，16 系列减 600，17 Pro Max 减 600，17/17 Pro 不减）。</li>
-      <li>价差 = 我方券后价 − 竞品券后价。<b>负数（绿）= 我们更便宜</b>，正数（红）= 我们更贵。</li>
-      <li>竞品 14/15 系列是「换电 100%」（换过新电池），我们是原电——注意产品口径不完全对等。</li>
-      <li>竞品 16 系列按电池健康度分档，主对比取<b>最低档</b>；明细表里有「对高档电池价差」列。</li>
-      <li>竞品 16 Pro Max 表里没有券后价列，按日常价对比；16 Pro 用其「新人价」当券后价。</li>
-      <li>竞品「随机颜色」SKU 不参与颜色对颜色的比价（我们没有对应 SKU）。</li>
+      <li>我方券后价 = 挂牌价 − Excel 第 4 列优惠券；券列缺失或非数值才回退系列固定券额并显式标记。</li>
+      <li>价差 = 我方券后价 − 竞品价格。券口径明确时是竞品券后价；券后未知时统一标注为「挂牌参考价（券后未知）」，不作主推/调价依据。<b>负数（绿）= 我方口径值更低</b>。</li>
+      <li>同档比较口径是「同机型+容量+成色，两侧正常色均值」；白色/银色/星光等溢价色与随机色两侧同时剔除。</li>
+      <li>电池只有竞品真实多档时才 strict 对齐；竞品单电池档或无电池信息只作 single_bucket_ref / no_battery_ref 降级参考，明细和导出会显示双方电池口径。</li>
+      <li>源数据 partial / failed / incomplete 时，缺记录只表示「未采到/数据不完整」，不能推定竞对无货或我方独占。</li>
+      <li>竞品「随机颜色/不挑颜色」SKU 不参与比价。</li>
       <li>颜色映射：紫→暗紫色、黑(14系)→深空黑色、黑色(15/16系)→黑色钛金属、原色→原色钛金属、沙漠金→沙漠色钛金属。</li>
     </ul>
     <h4>数据存在哪</h4>
     <ul style="line-height:1.9;padding-left:20px">
       <li>所有数据保存在<b>当前浏览器</b>里（IndexedDB），清浏览器数据会丢——定期到数据管理「导出快照」备份。</li>
-      <li>内嵌基线 = 2026-12-08 抖店导出表 + 鹅创 12.08 价格表，新设备首次打开自动加载。</li>
+      <li>内嵌基线随加密 bundle 自动加载；数据管理页会显示我方价表真实业务日期、竞品期次、源质量和观察日分布。</li>
     </ul>
     <h4>知识库同步（可选）</h4>
     <ul style="line-height:1.9;padding-left:20px">
