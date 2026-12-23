@@ -1410,19 +1410,24 @@ function buildSummaryMd(compName) {
   return markdownReport(compName);
 }
 
+function triggerKbWebhook(url, payload) {
+  // application/json 会触发 CORS preflight；webhook 端不处理 OPTIONS 时浏览器根本不会发出 POST。
+  // text/plain 是 safelisted Content-Type，配合 no-cors 做 fire-and-forget；响应不可读属预期。
+  try {
+    fetch(url, {
+      method: "POST",
+      mode: "no-cors",
+      headers: { "Content-Type": "text/plain;charset=UTF-8" },
+      body: JSON.stringify(payload),
+    }).catch(() => { /* 定时扫尾兜底 */ });
+  } catch (e) { /* 定时扫尾兜底 */ }
+}
+
 async function kbSync(payload) {
   const url = getKbWebhook();
   if (!url) return { skipped: true };
-  try {
-    const r = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    return { ok: r.ok, status: r.status };
-  } catch (e) {
-    return { ok: false, error: String(e) };
-  }
+  triggerKbWebhook(url, payload);
+  return { queued: true };
 }
 
 function fileToB64(file) {
@@ -1444,7 +1449,7 @@ async function syncAfterUpload(type, compName, file, rowsCount) {
     toast("提示：知识库同步未配置（数据管理→④），数据只存在本浏览器");
     return;
   }
-  toast("正在同步到知识库…");
+  toast("正在写入加密包到 GitHub 收件箱…");
   try {
     const key = await Crypto0.importKey(localStorage.getItem("bijia.key"));
     const date = type === "competitor" ? State.competitors[compName].latest.date : todayStr();
@@ -1467,15 +1472,11 @@ async function syncAfterUpload(type, compName, file, rowsCount) {
     const inboxPath = `inbox/${date}-${encodeURIComponent(name)}-${safeBase}.json`;
     await ghPutFile(inboxPath, utf8ToB64(JSON.stringify(encPayload)), `bijia inbox: ${type} ${name} ${date}`);
 
-    // 2. webhook 触发接收端立即处理（body 只是信号，不带数据；触发失败有半小时定时兜底）
-    try {
-      await fetch(getKbWebhook(), {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ signal: "bijia-upload", type, competitor: compName, date, at: bundle.at }),
-      });
-    } catch (e) { /* 忽略，定时兜底会处理 */ }
+    // 2. webhook 只发 fire-and-forget 信号，不带数据；text/plain + no-cors 避免 preflight，响应不可读属预期。
+    // 触发失败不影响收件箱数据，半小时定时扫尾会兜底消费。
+    triggerKbWebhook(getKbWebhook(), { signal: "bijia-upload", type, competitor: compName, date, at: bundle.at });
 
-    toast("✓ 已同步到知识库（加密传输）");
+    toast("✓ 加密包已写入 GitHub 收件箱；知识库将在半小时内自动同步（webhook 即时触发，定时任务扫尾兜底）");
   } catch (e) {
     toast("知识库同步失败：" + e.message + "（数据已存本浏览器，可在数据管理导出快照手动同步）", true);
   }
