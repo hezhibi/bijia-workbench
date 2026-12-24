@@ -565,10 +565,26 @@ const Crypto0 = {
 };
 
 async function unlockFlow() {
-  // 已缓存 key 直接用
+  // 已缓存 key 先解开当前内嵌基线才可用：密码轮换后旧 key 仍能 import 成功，但 AES-GCM 解密会失败。
   const cached = localStorage.getItem("bijia.key");
   if (cached) {
-    try { return await Crypto0.importKey(cached); } catch (e) { localStorage.removeItem("bijia.key"); }
+    let key = null;
+    try {
+      key = await Crypto0.importKey(cached);
+    } catch (e) {
+      localStorage.removeItem("bijia.key");
+    }
+    if (key) {
+      const r = await fetch("data-encrypted.json");
+      const payload = await r.json();
+      try {
+        await Crypto0.decryptJson(key, payload);
+        return key;
+      } catch (e) {
+        // 只移除失效登录态；④ 的 bijia.kbWebhook / bijia.ghToken 与密码 key 无关，必须保留。
+        localStorage.removeItem("bijia.key");
+      }
+    }
   }
   return new Promise(resolve => {
     const gate = document.createElement("div");
